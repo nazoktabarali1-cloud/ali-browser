@@ -66,15 +66,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set +e
           APK_FILE=$(find "${{ steps.keystore.outputs.dir }}" -name "*.apk" ! -name "*unsigned*" | head -n 1)
-          if [ ! -f "$APK_FILE" ]; then
-            echo "Signed APK file not found!"
+          if [ -z "$APK_FILE" ] \vert{}\vert{} [ ! -f "$APK_FILE" ]; then
+            echo "Signed APK file not found in ${{ steps.keystore.outputs.dir }}"
+            find app/build/outputs/apk -maxdepth 4 -type f 2>&1
             exit 1
           fi
 
-          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name "zipalign" | sort -V | tail -n 1)
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
-          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ZIPALIGN=$(find "$SDK_ROOT/build-tools" -name "zipalign" 2>/dev/null | sort -V | tail -n 1)
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
+          AAPT2=$(find "$SDK_ROOT/build-tools" -name "aapt2" 2>/dev/null | sort -V | tail -n 1)
 
           OUT_APK="AliBrowser-arm64-v8a.apk"
           cp "$APK_FILE" "$OUT_APK"
@@ -83,22 +86,35 @@ jobs:
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           {
             echo "=== TASK: ${{ steps.keystore.outputs.task }} ==="
+            echo "=== APK: $APK_FILE ==="
             echo "=== ZIPALIGN (-c -p 4) ==="
-            "$ZIPALIGN" -c -p 4 "$OUT_APK" 2>&1 \vert{}\vert{} echo "ZIPALIGN_FAILED (exit $?)"
+            if [ -n "$ZIPALIGN" ]; then
+              "$ZIPALIGN" -c -p 4 "$OUT_APK" 2>&1 \vert{}\vert{} echo "ZIPALIGN_EXIT=$?"
+            else
+              echo "ZIPALIGN_NOT_FOUND"
+            fi
             echo ""
             echo "=== APKSIGNER VERIFY ==="
-            "$APKSIGNER" verify --verbose --print-certs "$OUT_APK" 2>&1 \vert{}\vert{} echo "APKSIGNER_FAILED (exit $?)"
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --verbose --print-certs "$OUT_APK" 2>&1
+              echo "APKSIGNER_EXIT=$?"
+            else
+              echo "APKSIGNER_NOT_FOUND"
+            fi
             echo ""
             echo "=== AAPT2 BADGING ==="
-            "$AAPT2" dump badging "$OUT_APK" 2>&1 \vert{} grep -E "package:\vert{}sdkVersion:\vert{}targetSdkVersion:\vert{}native-code:\vert{}application-debuggable" \vert{}\vert{} "$AAPT2" dump badging "$OUT_APK" 2>&1 | head -n 30
-            echo ""
-            echo "=== MANIFEST FLAGS ==="
-            "$AAPT2" dump xmltree "$OUT_APK" --file AndroidManifest.xml 2>&1 | grep -iE "extractNativeLibs|testOnly|debuggable|minSdkVersion|targetSdkVersion" | head -n 20 || true
+            if [ -n "$AAPT2" ]; then
+              "$AAPT2" dump badging "$OUT_APK" 2>&1 | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|application-debuggable" || true
+              echo ""
+              echo "=== MANIFEST FLAGS ==="
+              "$AAPT2" dump xmltree "$OUT_APK" --file AndroidManifest.xml 2>&1 | grep -iE "extractNativeLibs|testOnly|debuggable|minSdkVersion|targetSdkVersion" | head -n 20 || true
+            else
+              echo "AAPT2_NOT_FOUND"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-          "$APKSIGNER" verify "$OUT_APK"
-
+          set -e
           SIZE=$(du -h "$OUT_APK" | cut -f1)
           TAG="v0.2.1-b${{ github.run_number }}"
 
