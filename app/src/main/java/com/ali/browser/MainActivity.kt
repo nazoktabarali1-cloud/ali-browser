@@ -6,7 +6,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -26,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -73,10 +71,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.ali.browser.data.BookmarkEntry
 import com.ali.browser.data.BrowserDb
 import com.ali.browser.data.HistoryEntry
+import com.ali.browser.download.DownloadEngine
 import com.ali.browser.engine.BrowserTab
 import com.ali.browser.engine.GeckoEngine
 import com.ali.browser.engine.TabManager
 import com.ali.browser.engine.TabManagerState
+import com.ali.browser.ui.BrowserSettingsAndExtensionsOverlay
+import com.ali.browser.ui.DownloadsOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mozilla.geckoview.GeckoSession
@@ -91,6 +92,8 @@ private enum class BrowserOverlay {
     TABS,
     BOOKMARKS,
     HISTORY,
+    DOWNLOADS,
+    SETTINGS,
     MENU
 }
 
@@ -104,6 +107,7 @@ private enum class SearchEngine(val label: String, val queryUrl: String) {
 class MainActivity : AppCompatActivity() {
 
     private lateinit var db: BrowserDb
+    private lateinit var downloadEngine: DownloadEngine
     private lateinit var tabManager: TabManager
 
     private var activeOverlay by mutableStateOf(BrowserOverlay.NONE)
@@ -111,20 +115,29 @@ class MainActivity : AppCompatActivity() {
     private var isPersian by mutableStateOf(true)
     private var searchEngine by mutableStateOf(SearchEngine.GOOGLE)
 
+    private val snackbarHostState = SnackbarHostState()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         db = BrowserDb.getInstance(this)
         GeckoEngine.getRuntime(this)
+        downloadEngine = DownloadEngine(context = this, db = db)
+
         tabManager = TabManager(
             context = this,
             db = db,
-            onDownloadRequested = { url, fileName, _ ->
-                // در مرحله بعد به DownloadEngine اختصاصی متصل می‌شود
-                val current = tabManager.state.value.activeTab
-                if (current != null && url.isNotBlank()) {
-                    // ثبت موقت پیام در لاگ تا مرحله دانلود منیجر
-                    android.util.Log.i("AliBrowser", "Download requested: $fileName ($url)")
+            onDownloadRequested = { url, fileName, mimeType ->
+                if (url.isNotBlank()) {
+                    downloadEngine.enqueueDownload(
+                        url = url,
+                        suggestedFileName = fileName,
+                        mimeType = mimeType
+                    )
+                    showSnackbar(
+                        if (isPersian) "دانلود «$fileName» به صف اضافه شد"
+                        else "Queued download: $fileName"
+                    )
                 }
             }
         )
@@ -165,9 +178,12 @@ class MainActivity : AppCompatActivity() {
                 MaterialTheme(colorScheme = colorScheme) {
                     AliBrowserRoot(
                         tabManager = tabManager,
+                        downloadEngine = downloadEngine,
                         db = db,
+                        snackbarHostState = snackbarHostState,
                         activeOverlay = activeOverlay,
                         onOverlayChange = { activeOverlay = it },
+                        onShowMessage = ::showSnackbar,
                         isPersian = isPersian,
                         onToggleLanguage = { isPersian = !isPersian },
                         isDark = useDark,
@@ -190,6 +206,19 @@ class MainActivity : AppCompatActivity() {
         if (::tabManager.isInitialized) {
             tabManager.releaseAll()
         }
+        if (::downloadEngine.isInitialized) {
+            downloadEngine.release()
+        }
+    }
+
+    private fun showSnackbar(message: String) {
+        if (message.isBlank()) return
+        runOnUiThread {
+            kotlinx.coroutines.MainScope().launch {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar(message)
+            }
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -207,9 +236,12 @@ class MainActivity : AppCompatActivity() {
 @Composable
 private fun AliBrowserRoot(
     tabManager: TabManager,
+    downloadEngine: DownloadEngine,
     db: BrowserDb,
+    snackbarHostState: SnackbarHostState,
     activeOverlay: BrowserOverlay,
     onOverlayChange: (BrowserOverlay) -> Unit,
+    onShowMessage: (String) -> Unit,
     isPersian: Boolean,
     onToggleLanguage: () -> Unit,
     isDark: Boolean,
@@ -218,10 +250,10 @@ private fun AliBrowserRoot(
     onSearchEngineChange: (SearchEngine) -> Unit
 ) {
     val tabState by tabManager.state.collectAsState()
+    val downloadState by downloadEngine.state.collectAsState()
     val activeTab = tabState.activeTab
     val splitTab = tabState.splitTab
     val scope = rememberCoroutineScope()
-    val snackbarHostState = remember { SnackbarHostState() }
 
     var isCurrentBookmarked by remember { mutableStateOf(false) }
 
@@ -265,13 +297,13 @@ private fun AliBrowserRoot(
                                     .firstOrNull { it.url == tab.url }
                                 if (existing != null) db.deleteBookmark(existing.id)
                                 isCurrentBookmarked = false
-                                snackbarHostState.showSnackbar(
+                                onShowMessage(
                                     bi(isPersian, "از بوکمارک‌ها حذف شد", "Removed from bookmarks")
                                 )
                             } else {
                                 db.addOrUpdateBookmark(tab.title.ifBlank { tab.url }, tab.url)
                                 isCurrentBookmarked = true
-                                snackbarHostState.showSnackbar(
+                                onShowMessage(
                                     bi(isPersian, "در بوکمارک‌ها ذخیره شد", "Saved to bookmarks")
                                 )
                             }
@@ -282,9 +314,14 @@ private fun AliBrowserRoot(
         },
         bottomBar = {
             if (!tabState.isFullScreen) {
+                val activeDownloadCount = downloadState.records.count {
+                    it.status == com.ali.browser.data.DownloadStatus.RUNNING ||
+                        it.status == com.ali.browser.data.DownloadStatus.QUEUED
+                }
                 BrowserBottomToolbar(
                     tab = activeTab,
                     tabCount = tabState.tabs.size,
+                    activeDownloadCount = activeDownloadCount,
                     isRtl = isPersian,
                     onBack = { tabManager.goBack() },
                     onForward = { tabManager.goForward() },
@@ -292,6 +329,11 @@ private fun AliBrowserRoot(
                     onOpenTabs = {
                         onOverlayChange(
                             if (activeOverlay == BrowserOverlay.TABS) BrowserOverlay.NONE else BrowserOverlay.TABS
+                        )
+                    },
+                    onOpenDownloads = {
+                        onOverlayChange(
+                            if (activeOverlay == BrowserOverlay.DOWNLOADS) BrowserOverlay.NONE else BrowserOverlay.DOWNLOADS
                         )
                     },
                     onOpenMenu = {
@@ -308,7 +350,6 @@ private fun AliBrowserRoot(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // ناحیه اصلی نمایش صفحه (تک‌صفحه‌ای یا Split Screen)
             Column(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
@@ -338,7 +379,6 @@ private fun AliBrowserRoot(
                     }
                 }
 
-                // صفحه دوم در حالت Split Screen
                 if (tabState.isSplitScreen && splitTab != null) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -388,7 +428,6 @@ private fun AliBrowserRoot(
                 }
             }
 
-            // پنل‌های شناور (تب‌ها، بوکمارک، تاریخچه، منو)
             when (activeOverlay) {
                 BrowserOverlay.TABS -> {
                     TabsSwitcherOverlay(
@@ -417,15 +456,13 @@ private fun AliBrowserRoot(
                         },
                         onSleepInactive = {
                             val count = tabManager.sleepInactiveTabs(0L)
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    bi(
-                                        isPersian,
-                                        "$count تب غیرفعال برای آزادسازی رم خوابانده شد",
-                                        "Slept $count inactive tabs to free RAM"
-                                    )
+                            onShowMessage(
+                                bi(
+                                    isPersian,
+                                    "$count تب غیرفعال برای آزادسازی رم خوابانده شد",
+                                    "Slept $count inactive tabs to free RAM"
                                 )
-                            }
+                            )
                         }
                     )
                 }
@@ -454,6 +491,24 @@ private fun AliBrowserRoot(
                     )
                 }
 
+                BrowserOverlay.DOWNLOADS -> {
+                    DownloadsOverlay(
+                        engine = downloadEngine,
+                        isRtl = isPersian,
+                        onDismiss = { onOverlayChange(BrowserOverlay.NONE) },
+                        onMessage = onShowMessage
+                    )
+                }
+
+                BrowserOverlay.SETTINGS -> {
+                    BrowserSettingsAndExtensionsOverlay(
+                        db = db,
+                        isRtl = isPersian,
+                        onDismiss = { onOverlayChange(BrowserOverlay.NONE) },
+                        onMessage = onShowMessage
+                    )
+                }
+
                 BrowserOverlay.MENU -> {
                     BrowserMenuDialog(
                         activeTab = activeTab,
@@ -463,6 +518,8 @@ private fun AliBrowserRoot(
                         onDismiss = { onOverlayChange(BrowserOverlay.NONE) },
                         onOpenBookmarks = { onOverlayChange(BrowserOverlay.BOOKMARKS) },
                         onOpenHistory = { onOverlayChange(BrowserOverlay.HISTORY) },
+                        onOpenDownloads = { onOverlayChange(BrowserOverlay.DOWNLOADS) },
+                        onOpenSettings = { onOverlayChange(BrowserOverlay.SETTINGS) },
                         onToggleDesktop = {
                             activeTab?.let { tabManager.toggleDesktopMode(it.id) }
                             onOverlayChange(BrowserOverlay.NONE)
@@ -554,7 +611,6 @@ private fun OmniboxTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // نوار آدرس
                 Surface(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(16.dp),
@@ -627,7 +683,6 @@ private fun OmniboxTopBar(
                     }
                 }
 
-                // دکمه رفرش / توقف
                 Surface(
                     shape = RoundedCornerShape(13.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -665,11 +720,13 @@ private fun OmniboxTopBar(
 private fun BrowserBottomToolbar(
     tab: BrowserTab?,
     tabCount: Int,
+    activeDownloadCount: Int,
     isRtl: Boolean,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onNewTab: () -> Unit,
     onOpenTabs: () -> Unit,
+    onOpenDownloads: () -> Unit,
     onOpenMenu: () -> Unit
 ) {
     Surface(
@@ -680,7 +737,7 @@ private fun BrowserBottomToolbar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -717,6 +774,31 @@ private fun BrowserBottomToolbar(
                     )
                 }
             }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (activeDownloadCount > 0) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                } else {
+                    Color.Transparent
+                },
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenDownloads)
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (activeDownloadCount > 0) "⬇ $activeDownloadCount" else "⬇",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (activeDownloadCount > 0) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                )
+            }
             ToolbarIconButton(
                 label = "⋮",
                 enabled = true,
@@ -734,14 +816,14 @@ private fun ToolbarIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(38.dp)
             .clip(RoundedCornerShape(12.dp))
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            fontSize = 19.sp,
+            fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
             color = if (enabled) {
                 MaterialTheme.colorScheme.onSurface
@@ -809,7 +891,7 @@ private fun NewTabStartPage(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Ali Browser · GeckoView",
+                    text = "Ali Browser · GeckoView v0.2.0",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -1353,6 +1435,8 @@ private fun BrowserMenuDialog(
     onDismiss: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onOpenHistory: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenSettings: () -> Unit,
     onToggleDesktop: () -> Unit,
     onToggleTheme: () -> Unit,
     onToggleLanguage: () -> Unit,
@@ -1371,8 +1455,10 @@ private fun BrowserMenuDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MenuActionRow(bi(isRtl, "🕵️ تب ناشناس جدید", "🕵️ New Private Tab"), onNewPrivateTab)
+                MenuActionRow(bi(isRtl, "⬇ دانلود منیجر", "⬇ Downloads"), onOpenDownloads)
                 MenuActionRow(bi(isRtl, "★ بوکمارک‌ها", "★ Bookmarks"), onOpenBookmarks)
                 MenuActionRow(bi(isRtl, "🕘 تاریخچه مرور", "🕘 History"), onOpenHistory)
+                MenuActionRow(bi(isRtl, "⚙ تنظیمات و افزونه‌ها", "⚙ Settings & Extensions"), onOpenSettings)
                 MenuActionRow(
                     if (activeTab?.desktopMode == true) {
                         bi(isRtl, "📱 بازگشت به حالت موبایل", "📱 Switch to Mobile Site")
