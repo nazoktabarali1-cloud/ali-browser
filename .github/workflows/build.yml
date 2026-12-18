@@ -31,21 +31,28 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "${{ github.workspace }}/release.jks"
+            echo "$KEYSTORE_BASE64" \vert{} base64 -d > "${{ github.workspace }}/release.jks"
             echo "path=${{ github.workspace }}/release.jks" >> "$GITHUB_OUTPUT"
-            echo "Release keystore configured."
           else
             echo "path=" >> "$GITHUB_OUTPUT"
-            echo "No release keystore secret found; falling back to debug signing."
           fi
 
       - name: Build arm64-v8a APK
+        shell: bash
         env:
           ALI_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
           ALI_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           ALI_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           ALI_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          if ! gradle assembleRelease --no-daemon 2>&1 | tee build.log; then
+            echo "### EXACT ERRORS" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            grep -nE "^e: |FAILURE:|What went wrong:|Execution failed|Unresolved reference|error:" build.log | head -n 60 >> "$GITHUB_STEP_SUMMARY" \vert{}\vert{} tail -n 60 build.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Build Summary
         shell: bash
