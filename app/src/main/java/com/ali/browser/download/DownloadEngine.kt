@@ -92,17 +92,14 @@ class DownloadEngine(
     }
 
     fun setDownloadDirectory(path: String) {
-        val dir = File(path.trim()).takeIf { it.isNotBlank() } ?: resolveDefaultDownloadDir(appCtx)
+        val clean = path.trim()
+        val dir = if (clean.isNotEmpty()) File(clean) else resolveDefaultDownloadDir(appCtx)
         if (!dir.exists()) dir.mkdirs()
         _state.update { it.copy(downloadDirectoryPath = dir.absolutePath) }
     }
 
     suspend fun findDuplicateByUrl(url: String): DownloadRecord? = db.findDownloadByUrl(url)
 
-    /**
-     * شروع یا افزودن دانلود جدید به صف.
-     * اگر allowDuplicate=false باشد و رکورد قبلی وجود داشته باشد، همان را برمی‌گرداند.
-     */
     fun enqueueDownload(
         url: String,
         suggestedFileName: String = "",
@@ -286,7 +283,7 @@ class DownloadEngine(
                 val computedHash = computeSha256(targetFile)
                 val expected = expectedSha256.trim().lowercase(Locale.US)
                 if (expected.isNotEmpty() && !computedHash.equals(expected, ignoreCase = true)) {
-                    throw IOException("SHA-256 mismatch (expected $expected, got $computedHash)")
+                    throw IOException("SHA-256 mismatch (expected $expected, got$computedHash)")
                 }
 
                 db.updateDownloadProgress(
@@ -311,7 +308,7 @@ class DownloadEngine(
                         downloadedBytes = targetFile.takeIf { it.exists() }?.length() ?: existingBytes,
                         totalBytes = record.totalBytes,
                         status = DownloadStatus.QUEUED,
-                        errorMessage = "Retry $attempt/$maxRetries: ${e.message.orEmpty().take(120)}"
+                        errorMessage = "Retry $attempt/$maxRetries:${e.message.orEmpty().take(120)}"
                     )
                     refreshFromDb()
                     delay(backoffMs)
@@ -360,7 +357,7 @@ class DownloadEngine(
                 else -> previousTotalBytes
             }
 
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            val buffer = ByteArray(STREAM_BUFFER_SIZE)
             var totalWritten = if (appendMode) existingBytes else 0L
             var windowBytes = 0L
             var windowStartMs = System.currentTimeMillis()
@@ -383,7 +380,6 @@ class DownloadEngine(
                         val now = System.currentTimeMillis()
                         val elapsedWindowMs = (now - windowStartMs).coerceAtLeast(1L)
 
-                        // اعمال محدودیت سرعت در صورت فعال بودن
                         val speedLimit = _state.value.speedLimitBytesPerSec
                         if (speedLimit > 0L && elapsedWindowMs < 1000L) {
                             val expectedMs = (windowBytes * 1000L) / speedLimit
@@ -437,7 +433,7 @@ class DownloadEngine(
     private fun computeSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { inp ->
-            val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+            val buf = ByteArray(STREAM_BUFFER_SIZE)
             while (true) {
                 val n = inp.read(buf)
                 if (n == -1) break
@@ -472,8 +468,9 @@ class DownloadEngine(
 
     companion object {
         private const val DEFAULT_MAX_CONCURRENT = 3
-        private const val DEFAULT_BUFFER_SIZE = 16 * 1024
+        private const val STREAM_BUFFER_SIZE = 16 * 1024
 
+        @Suppress("DEPRECATION")
         fun resolveDefaultDownloadDir(context: Context): File {
             val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val target = File(publicDownloads, "AliBrowser")
