@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -70,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.ali.browser.data.BookmarkEntry
 import com.ali.browser.data.BrowserDb
+import com.ali.browser.data.DownloadStatus
 import com.ali.browser.data.HistoryEntry
 import com.ali.browser.download.DownloadEngine
 import com.ali.browser.engine.BrowserTab
@@ -78,6 +78,10 @@ import com.ali.browser.engine.TabManager
 import com.ali.browser.engine.TabManagerState
 import com.ali.browser.ui.BrowserSettingsAndExtensionsOverlay
 import com.ali.browser.ui.DownloadsOverlay
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mozilla.geckoview.GeckoSession
@@ -109,6 +113,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var db: BrowserDb
     private lateinit var downloadEngine: DownloadEngine
     private lateinit var tabManager: TabManager
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var activeOverlay by mutableStateOf(BrowserOverlay.NONE)
     private var darkModeOverride by mutableStateOf<Boolean?>(null)
@@ -203,6 +209,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        uiScope.cancel()
         if (::tabManager.isInitialized) {
             tabManager.releaseAll()
         }
@@ -213,11 +220,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSnackbar(message: String) {
         if (message.isBlank()) return
-        runOnUiThread {
-            kotlinx.coroutines.MainScope().launch {
-                snackbarHostState.currentSnackbarData?.dismiss()
-                snackbarHostState.showSnackbar(message)
-            }
+        uiScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message)
         }
     }
 
@@ -315,8 +320,7 @@ private fun AliBrowserRoot(
         bottomBar = {
             if (!tabState.isFullScreen) {
                 val activeDownloadCount = downloadState.records.count {
-                    it.status == com.ali.browser.data.DownloadStatus.RUNNING ||
-                        it.status == com.ali.browser.data.DownloadStatus.QUEUED
+                    it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED
                 }
                 BrowserBottomToolbar(
                     tab = activeTab,
@@ -785,19 +789,22 @@ private fun BrowserBottomToolbar(
                     .height(34.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable(onClick = onOpenDownloads)
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = if (activeDownloadCount > 0) "⬇ $activeDownloadCount" else "⬇",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (activeDownloadCount > 0) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
-                )
+                Box(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (activeDownloadCount > 0) "⬇ $activeDownloadCount" else "⬇",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (activeDownloadCount > 0) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
             }
             ToolbarIconButton(
                 label = "⋮",
