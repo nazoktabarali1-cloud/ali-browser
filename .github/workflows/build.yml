@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -54,20 +57,34 @@ jobs:
             exit 1
           fi
 
-      - name: Build Summary
+      - name: Prepare APK & Publish GitHub Release
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          if [ -f "$APK_FILE" ]; then
-            SIZE=$(du -h "$APK_FILE" | cut -f1)
-            echo "### Build Succeeded" >> "$GITHUB_STEP_SUMMARY"
-            echo "- **APK:** \`$APK_FILE\`" >> "$GITHUB_STEP_SUMMARY"
-            echo "- **Size (arm64-v8a):** $SIZE" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "$APK_FILE" ]; then
+            echo "APK file not found!"
+            exit 1
           fi
+
+          OUT_APK="AliBrowser-arm64-v8a.apk"
+          cp "$APK_FILE" "$OUT_APK"
+          SIZE=$(du -h "$OUT_APK" | cut -f1)
+          TAG="v0.2.0-b${{ github.run_number }}"
+
+          gh release create "$TAG" "$OUT_APK" \
+            --title "Ali Browser $TAG" \
+            --notes "Automated arm64-v8a build #${{ github.run_number }} (commit ${GITHUB_SHA::7}) — Size: $SIZE" \
+            --latest
+
+          echo "### Build & Release Succeeded" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Release Tag:** \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **APK:** \`$OUT_APK\` ($SIZE)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AliBrowser-arm64-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: AliBrowser-arm64-v8a.apk
           if-no-files-found: error
