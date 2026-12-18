@@ -17,11 +17,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.ali.browser"
+        applicationId = "com.ali.browser.gecko"
         minSdk = 24
-        targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        targetSdk = 33
+        versionCode = 3
+        versionName = "0.2.1"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -87,7 +87,7 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 }
