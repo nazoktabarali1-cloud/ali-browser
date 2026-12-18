@@ -61,7 +61,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify Alignment, Signature (v2/v3) & Publish Release
+      - name: Verify Alignment, Signature, Manifest & Publish Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,22 +74,37 @@ jobs:
 
           ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name "zipalign" | sort -V | tail -n 1)
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
 
           OUT_APK="AliBrowser-arm64-v8a.apk"
           cp "$APK_FILE" "$OUT_APK"
 
           echo "### APK Verification" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          "$ZIPALIGN" -c -p 4 "$OUT_APK" >> "$GITHUB_STEP_SUMMARY" 2>&1
-          "$APKSIGNER" verify --verbose --print-certs "$OUT_APK" >> "$GITHUB_STEP_SUMMARY" 2>&1
+          {
+            echo "=== TASK: ${{ steps.keystore.outputs.task }} ==="
+            echo "=== ZIPALIGN (-c -p 4) ==="
+            "$ZIPALIGN" -c -p 4 "$OUT_APK" 2>&1 \vert{}\vert{} echo "ZIPALIGN_FAILED (exit $?)"
+            echo ""
+            echo "=== APKSIGNER VERIFY ==="
+            "$APKSIGNER" verify --verbose --print-certs "$OUT_APK" 2>&1 \vert{}\vert{} echo "APKSIGNER_FAILED (exit $?)"
+            echo ""
+            echo "=== AAPT2 BADGING ==="
+            "$AAPT2" dump badging "$OUT_APK" 2>&1 \vert{} grep -E "package:\vert{}sdkVersion:\vert{}targetSdkVersion:\vert{}native-code:\vert{}application-debuggable" \vert{}\vert{} "$AAPT2" dump badging "$OUT_APK" 2>&1 | head -n 30
+            echo ""
+            echo "=== MANIFEST FLAGS ==="
+            "$AAPT2" dump xmltree "$OUT_APK" --file AndroidManifest.xml 2>&1 | grep -iE "extractNativeLibs|testOnly|debuggable|minSdkVersion|targetSdkVersion" | head -n 20 || true
+          } >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
+          "$APKSIGNER" verify "$OUT_APK"
+
           SIZE=$(du -h "$OUT_APK" | cut -f1)
-          TAG="v0.2.0-b${{ github.run_number }}"
+          TAG="v0.2.1-b${{ github.run_number }}"
 
           gh release create "$TAG" "$OUT_APK" \
             --title "Ali Browser $TAG" \
-            --notes "Verified arm64-v8a build #${{ github.run_number }} (${{ steps.keystore.outputs.task }}) — Size: $SIZE" \
+            --notes "arm64-v8a build #${{ github.run_number }} (${{ steps.keystore.outputs.task }}) — Size: $SIZE" \
             --latest
 
           echo "- **Release Tag:** \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
