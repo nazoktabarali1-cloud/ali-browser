@@ -36,8 +36,12 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" \vert{} base64 -d > "${{ github.workspace }}/release.jks"
             echo "path=${{ github.workspace }}/release.jks" >> "$GITHUB_OUTPUT"
+            echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
+            echo "dir=app/build/outputs/apk/release" >> "$GITHUB_OUTPUT"
           else
             echo "path=" >> "$GITHUB_OUTPUT"
+            echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "dir=app/build/outputs/apk/debug" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build arm64-v8a APK
@@ -49,36 +53,45 @@ jobs:
           ALI_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -o pipefail
-          if ! gradle assembleRelease --no-daemon 2>&1 | tee build.log; then
+          if ! gradle ${{ steps.keystore.outputs.task }} --no-daemon 2>&1 | tee build.log; then
             echo "### EXACT ERRORS" >> "$GITHUB_STEP_SUMMARY"
             echo '```text' >> "$GITHUB_STEP_SUMMARY"
-            grep -nE "^e: |FAILURE:|What went wrong:|Execution failed|Unresolved reference|error:" build.log | head -n 60 >> "$GITHUB_STEP_SUMMARY" \vert{}\vert{} tail -n 60 build.log >> "$GITHUB_STEP_SUMMARY"
+            grep -nE "^e: |FAILURE:|What went wrong:|Execution failed|Unresolved reference|error:" build.log | head -n 60 >> "$GITHUB_STEP_SUMMARY" || tail -n 60 build.log >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
-      - name: Prepare APK & Publish GitHub Release
+      - name: Verify Alignment, Signature (v2/v3) & Publish Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          APK_FILE=$(find "${{ steps.keystore.outputs.dir }}" -name "*.apk" ! -name "*unsigned*" | head -n 1)
           if [ ! -f "$APK_FILE" ]; then
-            echo "APK file not found!"
+            echo "Signed APK file not found!"
             exit 1
           fi
 
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name "zipalign" | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+
           OUT_APK="AliBrowser-arm64-v8a.apk"
           cp "$APK_FILE" "$OUT_APK"
+
+          echo "### APK Verification" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          "$ZIPALIGN" -c -p 4 "$OUT_APK" >> "$GITHUB_STEP_SUMMARY" 2>&1
+          "$APKSIGNER" verify --verbose --print-certs "$OUT_APK" >> "$GITHUB_STEP_SUMMARY" 2>&1
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
           SIZE=$(du -h "$OUT_APK" | cut -f1)
           TAG="v0.2.0-b${{ github.run_number }}"
 
           gh release create "$TAG" "$OUT_APK" \
             --title "Ali Browser $TAG" \
-            --notes "Automated arm64-v8a build #${{ github.run_number }} (commit ${GITHUB_SHA::7}) — Size: $SIZE" \
+            --notes "Verified arm64-v8a build #${{ github.run_number }} (${{ steps.keystore.outputs.task }}) — Size: $SIZE" \
             --latest
 
-          echo "### Build & Release Succeeded" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Release Tag:** \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **APK:** \`$OUT_APK\` ($SIZE)" >> "$GITHUB_STEP_SUMMARY"
 
