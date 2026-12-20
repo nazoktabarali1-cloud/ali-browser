@@ -138,4 +138,125 @@ class PasswordVault(context: Context) :
         }
         return list
     }
+
+    /**
+     * Imports standard browser CSV (Chrome, Edge, Brave, Firefox):
+     * Chrome/Edge/Brave: name,url,username,password
+     * Firefox: url,username,password,...
+     */
+    fun importFromCsv(csvText: String): Int {
+        val rows = parseCsvRows(csvText)
+        if (rows.isEmpty()) return 0
+
+        val header = rows.first().map { it.trim().removePrefix("\uFEFF").lowercase() }
+        val urlIdx = header.indexOfFirst { it in listOf("url", "origin", "website", "site", "login_uri") }
+        val nameIdx = header.indexOfFirst { it in listOf("name", "title") }
+        val userIdx = header.indexOfFirst { it in listOf("username", "user", "login", "email", "login_username") }
+        val passIdx = header.indexOfFirst { it in listOf("password", "pass", "login_password") }
+
+        val hasHeader = passIdx >= 0 || urlIdx >= 0 || userIdx >= 0
+        val startIndex = if (hasHeader) 1 else 0
+
+        val existingKeys = getAllEntries().map {
+            "${it.site.lowercase()}|${it.username.lowercase()}|${it.password}"
+        }.toMutableSet()
+
+        var imported = 0
+        for (i in startIndex until rows.size) {
+            val cols = rows[i]
+            if (cols.isEmpty()) continue
+
+            val rawUrl = if (hasHeader && urlIdx in cols.indices) cols[urlIdx].trim()
+            else if (cols.size >= 4) cols[1].trim() else cols.getOrNull(0)?.trim().orEmpty()
+
+            val rawName = if (hasHeader && nameIdx in cols.indices) cols[nameIdx].trim() else ""
+            val site = rawUrl.ifBlank { rawName }
+
+            val username = if (hasHeader && userIdx in cols.indices) cols[userIdx].trim()
+            else if (cols.size >= 4) cols[2].trim() else cols.getOrNull(1)?.trim().orEmpty()
+
+            val password = if (hasHeader && passIdx in cols.indices) cols[passIdx]
+            else if (cols.size >= 4) cols[3] else cols.getOrNull(2).orEmpty()
+
+            if (site.isBlank() || password.isBlank()) continue
+
+            val key = "${site.lowercase()}|${username.lowercase()}|$password"
+            if (key in existingKeys) continue
+
+            saveEntry(site = site, username = username, password = password)
+            existingKeys.add(key)
+            imported++
+        }
+        return imported
+    }
+
+    fun exportToCsv(): String {
+        val sb = StringBuilder()
+        sb.appendLine("name,url,username,password")
+        getAllEntries().forEach { e ->
+            val name = csvEscape(e.site)
+            val url = csvEscape(e.site)
+            val user = csvEscape(e.username)
+            val pass = csvEscape(e.password)
+            sb.appendLine("$name,$url,$user,$pass")
+        }
+        return sb.toString()
+    }
+
+    private fun csvEscape(value: String): String {
+        return if (value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')) {
+            "\"" + value.replace("\"", "\"\"") + "\""
+        } else {
+            value
+        }
+    }
+
+    private fun parseCsvRows(text: String): List<List<String>> {
+        val result = mutableListOf<List<String>>()
+        val currentRow = mutableListOf<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < text.length && text[i + 1] == '"') {
+                        field.append('"')
+                        i++
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    field.append(ch)
+                }
+            } else {
+                when (ch) {
+                    '"' -> inQuotes = true
+                    ',' -> {
+                        currentRow.add(field.toString())
+                        field.setLength(0)
+                    }
+                    '\r' -> Unit
+                    '\n' -> {
+                        currentRow.add(field.toString())
+                        field.setLength(0)
+                        if (currentRow.any { it.isNotBlank() }) {
+                            result.add(currentRow.toList())
+                        }
+                        currentRow.clear()
+                    }
+                    else -> field.append(ch)
+                }
+            }
+            i++
+        }
+        if (field.isNotEmpty() || currentRow.isNotEmpty()) {
+            currentRow.add(field.toString())
+            if (currentRow.any { it.isNotBlank() }) {
+                result.add(currentRow.toList())
+            }
+        }
+        return result
+    }
 }
