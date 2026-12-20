@@ -149,7 +149,7 @@ private suspend fun extractReadableText(url: String): String = withContext(Dispa
         val client = OkHttpClient()
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Android) AliBrowser/0.8.1")
+            .header("User-Agent", "Mozilla/5.0 (Android) AliBrowser/0.8.2")
             .build()
         client.newCall(req).execute().use { resp ->
             val html = resp.body?.string().orEmpty()
@@ -368,7 +368,37 @@ private fun AliBrowserApp(
         prefs.themeMode == 2 -> true
         else -> systemDark
     }
-    val colorScheme = if (useDark) darkColorScheme() else lightColorScheme()
+    val accent = Phase1BrowserData.accentColors[prefs.accentIndex.coerceIn(0, Phase1BrowserData.accentColors.lastIndex)]
+    val colorScheme = if (useDark) {
+        darkColorScheme(
+            primary = accent.primary,
+            onPrimary = Color(0xFF000000),
+            primaryContainer = accent.primary.copy(alpha = 0.18f),
+            onPrimaryContainer = accent.primary,
+            secondary = accent.secondary,
+            onSecondary = Color(0xFF000000),
+            secondaryContainer = accent.primary.copy(alpha = 0.22f),
+            onSecondaryContainer = accent.primary,
+            background = Color(0xFF000000),
+            onBackground = Color(0xFFF2F4F8),
+            surface = Color(0xFF000000),
+            onSurface = Color(0xFFF2F4F8),
+            surfaceVariant = Color(0xFF0D1017),
+            onSurfaceVariant = Color(0xFF9AA4B2),
+            surfaceContainerLowest = Color(0xFF000000),
+            surfaceContainerLow = Color(0xFF07090D),
+            surfaceContainer = Color(0xFF0B0E14),
+            surfaceContainerHigh = Color(0xFF111620),
+            surfaceContainerHighest = Color(0xFF161D29),
+            outline = accent.primary.copy(alpha = 0.38f),
+            outlineVariant = Color(0xFF1B2230)
+        )
+    } else {
+        lightColorScheme(
+            primary = accent.primary,
+            secondary = accent.secondary
+        )
+    }
 
     MaterialTheme(colorScheme = colorScheme) {
         CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
@@ -376,7 +406,7 @@ private fun AliBrowserApp(
                 Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                     Surface(
                         tonalElevation = 3.dp,
-                        color = if (currentTab?.isIncognito == true) Color(0xFF1F2126) else MaterialTheme.colorScheme.surface
+                        color = if (currentTab?.isIncognito == true) Color(0xFF080A0F) else MaterialTheme.colorScheme.surface
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
@@ -403,7 +433,7 @@ private fun AliBrowserApp(
                                             showOmnibox = true
                                         },
                                     shape = RoundedCornerShape(24.dp),
-                                    color = if (currentTab?.isIncognito == true) Color(0xFF30333A) else MaterialTheme.colorScheme.surfaceVariant
+                                    color = if (currentTab?.isIncognito == true) Color(0xFF151922) else MaterialTheme.colorScheme.surfaceVariant
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
@@ -416,7 +446,7 @@ private fun AliBrowserApp(
                                                 else -> Icons.Default.Info
                                             },
                                             contentDescription = "Security",
-                                            tint = if (currentTab?.isSecure == true) Color(0xFF34A853) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            tint = if (currentTab?.isSecure == true) Color(0xFF00E676) else MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(18.dp).clickable {
                                                 if (!currentTab?.url.isNullOrBlank()) showSecurityDialog = true
                                             }
@@ -929,7 +959,7 @@ private fun AliBrowserApp(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(if (prefs.isPersian) "تنظیمات Ali Browser (v0.8.1)" else "Ali Browser Settings (v0.8.1)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                        Text(if (prefs.isPersian) "تنظیمات Ali Browser (v0.8.2)" else "Ali Browser Settings (v0.8.2)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                                         IconButton(onClick = { activeOverlay = ActiveOverlay.NONE }) { Icon(Icons.Default.Close, null) }
                                     }
                                 }
@@ -942,12 +972,40 @@ private fun AliBrowserApp(
                                                 listOf(
                                                     0 to (if (prefs.isPersian) "سیستم" else "System"),
                                                     1 to (if (prefs.isPersian) "روشن" else "Light"),
-                                                    2 to (if (prefs.isPersian) "تاریک" else "Dark")
+                                                    2 to (if (prefs.isPersian) "مشکی خالص" else "AMOLED Dark")
                                                 ).forEach { (mode, label) ->
                                                     FilterChip(
                                                         selected = prefs.themeMode == mode,
                                                         onClick = { updatePrefs(prefs.copy(themeMode = mode)) },
                                                         label = { Text(label) }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(if (prefs.isPersian) "رنگ تاکیدی (Accent Color)" else "Accent Color", fontWeight = FontWeight.Bold)
+                                            Row(
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Phase1BrowserData.accentColors.forEach { opt ->
+                                                    FilterChip(
+                                                        selected = prefs.accentIndex == opt.id,
+                                                        onClick = { updatePrefs(prefs.copy(accentIndex = opt.id)) },
+                                                        label = { Text(if (prefs.isPersian) opt.nameFa else opt.nameEn) },
+                                                        leadingIcon = {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(12.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(opt.primary)
+                                                            )
+                                                        }
                                                     )
                                                 }
                                             }
@@ -1108,7 +1166,7 @@ private fun AliBrowserApp(
                                 Icon(
                                     if (currentTab.isSecure) Icons.Default.Lock else Icons.Default.Warning,
                                     contentDescription = null,
-                                    tint = if (currentTab.isSecure) Color(0xFF34A853) else Color(0xFFEA4335)
+                                    tint = if (currentTab.isSecure) Color(0xFF00E676) else Color(0xFFEA4335)
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(if (currentTab.isSecure) (if (prefs.isPersian) "اتصال امن HTTPS" else "Connection is secure") else (if (prefs.isPersian) "اتصال ناامن" else "Not secure"))
@@ -1142,7 +1200,7 @@ private fun AliBrowserApp(
                         confirmButton = {
                             TextButton(onClick = {
                                 if (sTitle.isNotBlank() && sUrl.isNotBlank()) {
-                                    val palette = listOf(0xFF4285F4, 0xFFEA4335, 0xFF34A853, 0xFFFBBC04, 0xFFA142F4, 0xFF24C1E0)
+                                    val palette = listOf(0xFF00E5FF, 0xFF2979FF, 0xFF00E676, 0xFFFFB300, 0xFFFF5252, 0xFF24C1E0)
                                     val next = shortcuts + ShortcutItem(
                                         id = System.currentTimeMillis().toString(),
                                         title = sTitle.trim(),
