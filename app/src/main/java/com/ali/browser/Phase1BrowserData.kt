@@ -31,6 +31,14 @@ data class GradientThemeOption(
     val colors: List<Color>
 )
 
+data class AccentColorOption(
+    val id: Int,
+    val nameFa: String,
+    val nameEn: String,
+    val primary: Color,
+    val secondary: Color
+)
+
 data class WeatherState(
     val tempC: String = "--",
     val description: String = "",
@@ -40,7 +48,8 @@ data class WeatherState(
 data class BrowserPrefs(
     val isPersian: Boolean = true,
     val themeIndex: Int = 0,
-    val themeMode: Int = 0, // 0=System, 1=Light, 2=Dark
+    val themeMode: Int = 2, // 0=System, 1=Light, 2=Dark (AMOLED)
+    val accentIndex: Int = 0, // 0=Cyan/Turquoise
     val searchEngineId: String = "google",
     val textZoomPercent: Int = 100,
     val dohEnabled: Boolean = false,
@@ -48,7 +57,7 @@ data class BrowserPrefs(
     val localProxyEnabled: Boolean = false,
     val proxyAddress: String = "127.0.0.1:7890",
     val downloadDirUri: String = "",
-    val autoSleepMinutes: Int = 0, // 0 = disabled
+    val autoSleepMinutes: Int = 0,
     val showQuickBookmarkBar: Boolean = true,
     val gridTabView: Boolean = true
 )
@@ -61,6 +70,14 @@ object Phase1BrowserData {
         .readTimeout(6, TimeUnit.SECONDS)
         .build()
 
+    val accentColors = listOf(
+        AccentColorOption(0, "فیروزه‌ای", "Turquoise", Color(0xFF00E5FF), Color(0xFF18FFFF)),
+        AccentColorOption(1, "آبی نئونی", "Electric Blue", Color(0xFF2979FF), Color(0xFF40C4FF)),
+        AccentColorOption(2, "زمردی", "Emerald", Color(0xFF00E676), Color(0xFF69F0AE)),
+        AccentColorOption(3, "طلایی", "Amber Gold", Color(0xFFFFB300), Color(0xFFFFD54F)),
+        AccentColorOption(4, "مرجانی", "Coral", Color(0xFFFF5252), Color(0xFFFF8A80))
+    )
+
     val searchEngines = listOf(
         SearchEngineOption("google", "Google", "https://www.google.com/search?q="),
         SearchEngineOption("duck", "DuckDuckGo", "https://duckduckgo.com/?q="),
@@ -69,23 +86,23 @@ object Phase1BrowserData {
     )
 
     val gradientThemes = listOf(
-        GradientThemeOption(0, "اقیانوس آرام", "Ocean Breeze", listOf(Color(0xFF0F2027), Color(0xFF203A43), Color(0xFF2C5364))),
-        GradientThemeOption(1, "غروب بنفش", "Sunset Violet", listOf(Color(0xFF2E1A47), Color(0xFF6B2D5C), Color(0xFFB56576))),
-        GradientThemeOption(2, "جنگل زمردی", "Emerald Forest", listOf(Color(0xFF0B3B2E), Color(0xFF145A32), Color(0xFF1E8449))),
-        GradientThemeOption(3, "سحرگاه آبی", "Dawn Blue", listOf(Color(0xFF1A2980), Color(0xFF26D0CE))),
-        GradientThemeOption(4, "شب ذغالی", "Carbon Night", listOf(Color(0xFF121214), Color(0xFF1E222A), Color(0xFF2B313C)))
+        GradientThemeOption(0, "مشکی فیروزه‌ای", "AMOLED Cyan", listOf(Color(0xFF000000), Color(0xFF041C24), Color(0xFF062C36))),
+        GradientThemeOption(1, "مشکی خالص", "Pure AMOLED", listOf(Color(0xFF000000), Color(0xFF05070A), Color(0xFF0B0F17))),
+        GradientThemeOption(2, "اقیانوس آرام", "Ocean Breeze", listOf(Color(0xFF0F2027), Color(0xFF203A43), Color(0xFF2C5364))),
+        GradientThemeOption(3, "جنگل زمردی", "Emerald Forest", listOf(Color(0xFF041F18), Color(0xFF0B3B2E), Color(0xFF145A32))),
+        GradientThemeOption(4, "آبی عمیق", "Deep Blue", listOf(Color(0xFF020817), Color(0xFF0A1F44), Color(0xFF133B7A)))
     )
 
     val groupColorOptions = listOf(
-        "#4285F4", "#EA4335", "#FBBC04", "#34A853",
-        "#A142F4", "#24C1E0", "#FF6D01", "#E91E63"
+        "#00E5FF", "#2979FF", "#00E676", "#FFB300",
+        "#FF5252", "#24C1E0", "#FF6D01", "#E91E63"
     )
 
     private val defaultShortcuts = listOf(
-        ShortcutItem("1", "Google", "https://www.google.com", 0xFF4285F4),
-        ShortcutItem("2", "YouTube", "https://m.youtube.com", 0xFFEA4335),
+        ShortcutItem("1", "Google", "https://www.google.com", 0xFF2979FF),
+        ShortcutItem("2", "YouTube", "https://m.youtube.com", 0xFFFF5252),
         ShortcutItem("3", "GitHub", "https://github.com", 0xFF24292E),
-        ShortcutItem("4", "Wikipedia", "https://fa.wikipedia.org", 0xFF546E7A)
+        ShortcutItem("4", "Wikipedia", "https://fa.wikipedia.org", 0xFF00B8D4)
     )
 
     fun loadPrefs(context: Context): BrowserPrefs {
@@ -93,7 +110,8 @@ object Phase1BrowserData {
         return BrowserPrefs(
             isPersian = sp.getBoolean("is_persian", true),
             themeIndex = sp.getInt("theme_index", 0).coerceIn(0, gradientThemes.lastIndex),
-            themeMode = sp.getInt("theme_mode", 0).coerceIn(0, 2),
+            themeMode = sp.getInt("theme_mode", 2).coerceIn(0, 2),
+            accentIndex = sp.getInt("accent_index", 0).coerceIn(0, accentColors.lastIndex),
             searchEngineId = sp.getString("search_engine", "google") ?: "google",
             textZoomPercent = sp.getInt("text_zoom", 100).coerceIn(70, 160),
             dohEnabled = sp.getBoolean("doh_enabled", false),
@@ -113,6 +131,7 @@ object Phase1BrowserData {
             .putBoolean("is_persian", prefs.isPersian)
             .putInt("theme_index", prefs.themeIndex)
             .putInt("theme_mode", prefs.themeMode)
+            .putInt("accent_index", prefs.accentIndex)
             .putString("search_engine", prefs.searchEngineId)
             .putInt("text_zoom", prefs.textZoomPercent)
             .putBoolean("doh_enabled", prefs.dohEnabled)
