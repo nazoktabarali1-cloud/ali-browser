@@ -20,13 +20,13 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URL
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.HttpsURLConnection
 
 data class SecurityCheckItem(
     val title: String,
@@ -47,87 +47,88 @@ data class SecurityAuditReport(
 )
 
 private object SecurityAuditor {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
     suspend fun audit(rawUrl: String): Result<SecurityAuditReport> = withContext(Dispatchers.IO) {
         val normalized = if (rawUrl.startsWith("http", ignoreCase = true)) rawUrl.trim() else "https://${rawUrl.trim()}"
         try {
-            val url = URL(normalized)
-            if (!url.protocol.equals("https", ignoreCase = true)) {
+            if (!normalized.startsWith("https://", ignoreCase = true)) {
                 return@withContext Result.failure(IllegalArgumentException("Only HTTPS URLs support TLS certificate auditing"))
             }
-            val conn = (url.openConnection() as HttpsURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                requestMethod = "HEAD"
-            }
-            conn.connect()
+            val req = Request.Builder().url(normalized).head().build()
+            client.newCall(req).execute().use { resp ->
+                val handshake = resp.handshake
+                val protocol = handshake?.tlsVersion?.javaName ?: "Unknown"
+                val cipher = handshake?.cipherSuite?.javaName ?: "Unknown"
+                val cert = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
 
-            val protocol = conn.cipherSuite.let { conn.session.protocol }
-            val cipher = conn.cipherSuite
-            val cert = conn.serverCertificates.firstOrNull() as? X509Certificate
-            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            val issuer = cert?.issuerX500Principal?.name ?: "Unknown"
-            val notAfter = cert?.notAfter
-            val validUntil = if (notAfter != null) fmt.format(notAfter) else "Unknown"
-            val daysLeft = if (notAfter != null) {
-                TimeUnit.MILLISECONDS.toDays(notAfter.time - System.currentTimeMillis())
-            } else 0L
-            val sha256 = cert?.encoded?.let { bytes ->
-                MessageDigest.getInstance("SHA-256").digest(bytes)
-                    .joinToString(":") { "%02X".format(it) }
-                    .take(47) + "…"
-            } ?: "N/A"
+                val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+                val issuer = cert?.issuerX500Principal?.name ?: "Unknown"
+                val notAfter = cert?.notAfter
+                val validUntil = if (notAfter != null) fmt.format(notAfter) else "Unknown"
+                val daysLeft = if (notAfter != null) {
+                    TimeUnit.MILLISECONDS.toDays(notAfter.time - System.currentTimeMillis())
+                } else 0L
+                val sha256 = cert?.encoded?.let { bytes ->
+                    MessageDigest.getInstance("SHA-256").digest(bytes)
+                        .joinToString(":") { "%02X".format(it) }
+                        .take(47) + "…"
+                } ?: "N/A"
 
-            val checks = mutableListOf<SecurityCheckItem>()
-            var score = 0
+                val checks = mutableListOf<SecurityCheckItem>()
+                var score = 0
 
-            val modernTls = protocol == "TLSv1.3" || protocol == "TLSv1.2"
-            checks.add(SecurityCheckItem("TLS Protocol", modernTls, protocol))
-            if (modernTls) score += 25
+                val modernTls = protocol == "TLSv1.3" || protocol == "TLSv1.2"
+                checks.add(SecurityCheckItem("TLS Protocol", modernTls, protocol))
+                if (modernTls) score += 25
 
-            val certValid = daysLeft > 7
-            checks.add(SecurityCheckItem("Certificate Validity", certValid, "$daysLeft days remaining"))
-            if (certValid) score += 15
+                val certValid = daysLeft > 7
+                checks.add(SecurityCheckItem("Certificate Validity", certValid, "$daysLeft days remaining"))
+                if (certValid) score += 15
 
-            val headerChecks = listOf(
-                Triple("Strict-Transport-Security", "HSTS", 15),
-                Triple("Content-Security-Policy", "CSP", 15),
-                Triple("X-Frame-Options", "Clickjacking Protection", 10),
-                Triple("X-Content-Type-Options", "MIME Sniffing Protection", 10),
-                Triple("Referrer-Policy", "Referrer Policy", 5),
-                Triple("Permissions-Policy", "Permissions Policy", 5)
-            )
-
-            headerChecks.forEach { (header, label, points) ->
-                val value = conn.getHeaderField(header)
-                val ok = !value.isNullOrBlank()
-                if (ok) score += points
-                checks.add(SecurityCheckItem(label, ok, value ?: "Missing"))
-            }
-
-            conn.disconnect()
-
-            val grade = when {
-                score >= 90 -> "A+"
-                score >= 80 -> "A"
-                score >= 65 -> "B"
-                score >= 50 -> "C"
-                score >= 35 -> "D"
-                else -> "F"
-            }
-
-            Result.success(
-                SecurityAuditReport(
-                    score = score,
-                    grade = grade,
-                    tlsProtocol = protocol,
-                    cipherSuite = cipher,
-                    issuer = issuer,
-                    validUntil = validUntil,
-                    daysRemaining = daysLeft,
-                    certSha256 = sha256,
-                    checks = checks
+                val headerChecks = listOf(
+                    Triple("Strict-Transport-Security", "HSTS", 15),
+                    Triple("Content-Security-Policy", "CSP", 15),
+                    Triple("X-Frame-Options", "Clickjacking Protection", 10),
+                    Triple("X-Content-Type-Options", "MIME Sniffing Protection", 10),
+                    Triple("Referrer-Policy", "Referrer Policy", 5),
+                    Triple("Permissions-Policy", "Permissions Policy", 5)
                 )
-            )
+
+                headerChecks.forEach { (header, label, points) ->
+                    val value = resp.header(header)
+                    val ok = !value.isNullOrBlank()
+                    if (ok) score += points
+                    checks.add(SecurityCheckItem(label, ok, value ?: "Missing"))
+                }
+
+                val grade = when {
+                    score >= 90 -> "A+"
+                    score >= 80 -> "A"
+                    score >= 65 -> "B"
+                    score >= 50 -> "C"
+                    score >= 35 -> "D"
+                    else -> "F"
+                }
+
+                Result.success(
+                    SecurityAuditReport(
+                        score = score,
+                        grade = grade,
+                        tlsProtocol = protocol,
+                        cipherSuite = cipher,
+                        issuer = issuer,
+                        validUntil = validUntil,
+                        daysRemaining = daysLeft,
+                        certSha256 = sha256,
+                        checks = checks
+                    )
+                )
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }
