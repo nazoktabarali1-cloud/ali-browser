@@ -57,6 +57,7 @@ import okhttp3.Request
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.WebResponse
 import java.io.File
 import java.io.FileOutputStream
@@ -796,7 +797,7 @@ private fun AliBrowserApp(
                                     ListItem(
                                         headlineContent = { Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         supportingContent = { Text(if (prefs.isPersian) "رفتن به این تب" else "Switch to tab", color = MaterialTheme.colorScheme.primary) },
-                                        leadingIcon = { Icon(Icons.Default.Tab, null, tint = MaterialTheme.colorScheme.primary) },
+                                        leadingContent = { Icon(Icons.Default.Tab, null, tint = MaterialTheme.colorScheme.primary) },
                                         modifier = Modifier.clickable { tabManager.selectTab(t.id); showOmnibox = false }
                                     )
                                 }
@@ -804,7 +805,7 @@ private fun AliBrowserApp(
                                     ListItem(
                                         headlineContent = { Text(b.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         supportingContent = { Text(b.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                        leadingIcon = { Icon(Icons.Default.Bookmark, null) },
+                                        leadingContent = { Icon(Icons.Default.Bookmark, null) },
                                         modifier = Modifier.clickable { currentTab?.id?.let { navigateInTab(it, b.url) }; showOmnibox = false }
                                     )
                                 }
@@ -812,14 +813,14 @@ private fun AliBrowserApp(
                                     ListItem(
                                         headlineContent = { Text(h.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         supportingContent = { Text(h.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                        leadingIcon = { Icon(Icons.Default.History, null) },
+                                        leadingContent = { Icon(Icons.Default.History, null) },
                                         modifier = Modifier.clickable { currentTab?.id?.let { navigateInTab(it, h.url) }; showOmnibox = false }
                                     )
                                 }
                                 items(webSuggestions, key = { "ws_$it" }) { s ->
                                     ListItem(
                                         headlineContent = { Text(s) },
-                                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                                        leadingContent = { Icon(Icons.Default.Search, null) },
                                         modifier = Modifier.clickable { currentTab?.id?.let { navigateInTab(it, s) }; showOmnibox = false }
                                     )
                                 }
@@ -1295,6 +1296,18 @@ private fun TabWebOrStartContent(
                             isIncognito = tab.isIncognito,
                             desktopMode = tab.desktopMode
                         ).also { s ->
+                            s.mediaSessionDelegate = object : MediaSession.Delegate {
+                                override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
+                                    tabManager.updateTab(tab.id) { it.copy(mediaSession = mediaSession) }
+                                    val muted = tabManager.tabs.firstOrNull { it.id == tab.id }?.isMuted == true
+                                    mediaSession.muteAudio(muted)
+                                }
+
+                                override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
+                                    tabManager.updateTab(tab.id) { it.copy(mediaSession = null) }
+                                }
+                            }
+
                             s.permissionDelegate = object : GeckoSession.PermissionDelegate {
                                 override fun onContentPermissionRequest(
                                     session: GeckoSession,
@@ -1412,7 +1425,6 @@ private fun TabWebOrStartContent(
                             }
 
                             s.open(runtime)
-                            s.setMuted(tab.isMuted)
                             tabManager.updateTab(tab.id) { it.copy(session = s) }
                             if (tab.url.isNotBlank()) s.loadUri(tab.url)
                         }
