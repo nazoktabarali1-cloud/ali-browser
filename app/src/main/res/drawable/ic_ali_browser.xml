@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Pure AMOLED Black Background -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Outer Cyan Glow Ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="3.5"
+        android:pathData="M54,16 A38,38 0 1,1 53.99,16 Z" />
+
+    <!-- Inner Electric Blue Orbit -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2979FF"
+        android:strokeWidth="2.5"
+        android:pathData="M24,54 A30,16 0 1,0 84,54 A30,16 0 1,0 24,54 Z" />
+
+    <!-- Stylized "A" Compass Mark -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M54,27 L73,75 L64,75 L59.5,63 L48.5,63 L44,75 L35,75 Z M54,43 L50.5,55 L57.5,55 Z" />
+
+</vector>
