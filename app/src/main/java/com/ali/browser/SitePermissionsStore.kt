@@ -52,10 +52,31 @@ class SitePermissionsStore(private val context: Context) :
         GeckoEngine.updateContentBlocking(context, isAdTrackerBlockEnabled(), enabled)
     }
 
+    fun getWhitelistedHosts(): Set<String> {
+        return prefs.getStringSet("adblock_whitelist", emptySet())?.toSet() ?: emptySet()
+    }
+
+    fun isHostWhitelisted(urlOrHost: String?): Boolean {
+        val host = extractHost(urlOrHost).ifBlank { urlOrHost?.trim()?.lowercase().orEmpty() }
+            .removePrefix("www.")
+        if (host.isBlank()) return false
+        return getWhitelistedHosts().contains(host)
+    }
+
+    fun setHostWhitelisted(urlOrHost: String?, whitelisted: Boolean) {
+        val host = extractHost(urlOrHost).ifBlank { urlOrHost?.trim()?.lowercase().orEmpty() }
+            .removePrefix("www.")
+        if (host.isBlank()) return
+        val next = getWhitelistedHosts().toMutableSet()
+        if (whitelisted) next.add(host) else next.remove(host)
+        prefs.edit().putStringSet("adblock_whitelist", next).apply()
+    }
+
     fun extractHost(url: String?): String {
         if (url.isNullOrBlank()) return ""
         return try {
-            Uri.parse(url).host?.lowercase().orEmpty()
+            val normalized = if (url.startsWith("http", true)) url else "https://$url"
+            Uri.parse(normalized).host?.lowercase().orEmpty()
         } catch (_: Exception) {
             ""
         }
