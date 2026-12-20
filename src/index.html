@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ali Browser</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-dark">
+  <div id="app">
+    <header id="tab-bar">
+      <div id="tabs-container"></div>
+      <button id="btn-new-tab" class="icon-btn" title="New Tab (Ctrl+T)">+</button>
+      <button id="btn-new-incognito" class="icon-btn" title="New Incognito Tab (Ctrl+Shift+N)">🕶</button>
+      <button id="btn-vertical-tabs" class="icon-btn" title="Toggle Vertical Tabs">◧</button>
+      <button id="btn-split-screen" class="icon-btn" title="Toggle Split Screen">▥</button>
+      <button id="btn-tabs-panel" class="icon-btn" title="Manage Tabs & Groups">☰</button>
+    </header>
+
+    <nav id="toolbar">
+      <button id="btn-back" class="icon-btn" title="Back">&#8592;</button>
+      <button id="btn-forward" class="icon-btn" title="Forward">&#8594;</button>
+      <button id="btn-reload" class="icon-btn" title="Reload">&#8635;</button>
+      <button id="btn-home" class="icon-btn" title="Home">&#8962;</button>
+
+      <div id="omnibox-wrap" dir="ltr">
+        <span id="security-badge" title="Security">○</span>
+        <input id="omnibox" type="text" placeholder="Search or enter web address..." autocomplete="off" />
+        <button id="btn-bookmark" class="icon-btn small" title="Bookmark">☆</button>
+        <div id="omnibox-dropdown" class="hidden"></div>
+      </div>
+
+      <button id="btn-ai" class="icon-btn" title="AI Assistant & TTS">✨</button>
+      <button id="btn-find" class="icon-btn" title="Find in Page (Ctrl+F)">🔍</button>
+      <button id="btn-reader" class="icon-btn" title="Reader Mode">📖</button>
+      <button id="btn-pdf" class="icon-btn" title="Save as PDF">📄</button>
+      <button id="btn-print" class="icon-btn" title="Print (Ctrl+P)">🖨</button>
+      <button id="btn-source" class="icon-btn" title="View Source (Ctrl+U)">&lt;/&gt;</button>
+      <button id="btn-devtools" class="icon-btn" title="DevTools (F12)">🛠</button>
+      <button id="btn-fullscreen" class="icon-btn" title="Fullscreen (F11)">⛶</button>
+
+      <button id="btn-privacy" class="icon-btn" title="Privacy & Permissions">🛡</button>
+      <button id="btn-passwords" class="icon-btn" title="Passwords (DPAPI)">🔑</button>
+      <button id="btn-extensions" class="icon-btn" title="Extensions">🧩</button>
+      <button id="btn-cloud-sync" class="icon-btn" title="Cloud Sync (Render)">☁</button>
+      <button id="btn-sync" class="icon-btn" title="E2EE Sync, Metrics & Updates">🔄</button>
+
+      <button id="btn-restore-tab" class="icon-btn" title="Restore Closed Tab (Ctrl+Shift+T)">↺</button>
+      <button id="btn-downloads" class="icon-btn" title="Downloads">↓</button>
+      <button id="btn-history" class="icon-btn" title="History">⏱</button>
+      <button id="btn-bookmarks" class="icon-btn" title="Bookmarks">★</button>
+      <button id="btn-settings" class="icon-btn" title="Settings">⚙</button>
+    </nav>
+
+    <div id="find-bar" class="hidden">
+      <input id="find-input" type="text" placeholder="جستجو در صفحه..." autocomplete="off" />
+      <span id="find-count">0/0</span>
+      <button id="btn-find-prev" class="icon-btn small" title="Previous">▲</button>
+      <button id="btn-find-next" class="icon-btn small" title="Next">▼</button>
+      <button id="btn-find-close" class="icon-btn small" title="Close">✕</button>
+    </div>
+
+    <div id="bookmark-bar"></div>
+
+    <div id="workspace">
+      <aside id="vertical-tab-sidebar" class="hidden">
+        <div class="vtab-header">
+          <span id="vtab-title">تب‌ها</span>
+          <div>
+            <button id="btn-vtab-new" class="icon-btn small" title="New Tab">+</button>
+            <button id="btn-vtab-exit" class="icon-btn small" title="Horizontal Tabs">⬓</button>
+          </div>
+        </div>
+        <div id="vertical-tabs-container"></div>
+      </aside>
+
+      <main id="viewport">
+        <div id="new-tab-page">
+          <div id="ntp-clock" style="font-size:46px;font-weight:300;letter-spacing:1px">--:--</div>
+          <div id="ntp-date" style="font-size:13px;opacity:0.85;margin-top:-16px"></div>
+          <div id="ntp-weather" style="font-size:13px;padding:6px 14px;border-radius:16px;background:rgba(255,255,255,0.16)">Tehran • --°C</div>
+          <h1 class="ntp-title" style="font-size:28px">Ali Browser</h1>
+          <form id="ntp-search-form" dir="ltr">
+            <input id="ntp-search-input" type="text" placeholder="Search Google or type a URL..." autocomplete="off" />
+            <button type="submit">Go</button>
+          </form>
+          <div id="ntp-shortcuts"></div>
+        </div>
+        <div id="webviews-container"></div>
+
+        <section id="reader-overlay" class="hidden reader-dark">
+          <div class="reader-toolbar">
+            <strong id="reader-label">حالت مطالعه (Reader Mode)</strong>
+            <div class="list-card-actions" style="margin-top:0">
+              <button id="btn-reader-minus" class="btn">A-</button>
+              <button id="btn-reader-plus" class="btn">A+</button>
+              <button id="btn-reader-theme" class="btn">تم</button>
+              <button id="btn-reader-close" class="btn danger">بستن</button>
+            </div>
+          </div>
+          <article id="reader-article">
+            <h1 id="reader-title"></h1>
+            <div id="reader-url"></div>
+            <div id="reader-body"></div>
+          </article>
+        </section>
+      </main>
+    </div>
+
+    <aside id="side-panel" class="hidden">
+      <div class="panel-header">
+        <h2 id="panel-title">Panel</h2>
+        <button id="btn-close-panel" class="icon-btn">✕</button>
+      </div>
+      <div id="panel-content"></div>
+    </aside>
+  </div>
+
+  <input id="bookmark-import-input" type="file" accept=".html,.htm,text/html" class="hidden" />
+  <script src="renderer.js"></script>
+</body>
+</html>
