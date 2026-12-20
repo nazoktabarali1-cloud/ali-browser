@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -110,6 +111,20 @@ class PasswordVault(context: Context) :
         writableDatabase.update("passwords", cv, "id=?", arrayOf(id.toString()))
     }
 
+    fun upsertLogin(site: String, username: String, password: String) {
+        val cleanSite = site.trim()
+        val cleanUser = username.trim()
+        if (cleanSite.isBlank() || password.isBlank()) return
+        val existing = findMatchingForUrl(cleanSite).firstOrNull {
+            it.username.equals(cleanUser, ignoreCase = true)
+        }
+        if (existing != null) {
+            updateEntry(existing.id, existing.site, cleanUser, password)
+        } else {
+            saveEntry(cleanSite, cleanUser, password)
+        }
+    }
+
     fun deleteEntry(id: Long) {
         writableDatabase.delete("passwords", "id=?", arrayOf(id.toString()))
     }
@@ -139,11 +154,28 @@ class PasswordVault(context: Context) :
         return list
     }
 
-    /**
-     * Imports standard browser CSV (Chrome, Edge, Brave, Firefox):
-     * Chrome/Edge/Brave: name,url,username,password
-     * Firefox: url,username,password,...
-     */
+    fun findMatchingForUrl(urlOrHost: String): List<PasswordEntry> {
+        val raw = urlOrHost.trim()
+        if (raw.isBlank()) return emptyList()
+        val host = try {
+            val normalized = if (raw.startsWith("http", true)) raw else "https://$raw"
+            Uri.parse(normalized).host?.lowercase()?.removePrefix("www.").orEmpty()
+        } catch (_: Exception) {
+            raw.lowercase().removePrefix("www.")
+        }
+        if (host.isBlank()) return emptyList()
+        return getAllEntries().filter { entry ->
+            val savedHost = try {
+                val normalized = if (entry.site.startsWith("http", true)) entry.site else "https://${entry.site}"
+                Uri.parse(normalized).host?.lowercase()?.removePrefix("www.").orEmpty()
+                    .ifBlank { entry.site.lowercase() }
+            } catch (_: Exception) {
+                entry.site.lowercase()
+            }
+            savedHost == host || host.endsWith(".$savedHost") || savedHost.endsWith(".$host")
+        }
+    }
+
     fun importFromCsv(csvText: String): Int {
         val rows = parseCsvRows(csvText)
         if (rows.isEmpty()) return 0
@@ -194,11 +226,7 @@ class PasswordVault(context: Context) :
         val sb = StringBuilder()
         sb.appendLine("name,url,username,password")
         getAllEntries().forEach { e ->
-            val name = csvEscape(e.site)
-            val url = csvEscape(e.site)
-            val user = csvEscape(e.username)
-            val pass = csvEscape(e.password)
-            sb.appendLine("$name,$url,$user,$pass")
+            sb.appendLine("${csvEscape(e.site)},${csvEscape(e.site)},${csvEscape(e.username)},${csvEscape(e.password)}")
         }
         return sb.toString()
     }
@@ -206,9 +234,7 @@ class PasswordVault(context: Context) :
     private fun csvEscape(value: String): String {
         return if (value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')) {
             "\"" + value.replace("\"", "\"\"") + "\""
-        } else {
-            value
-        }
+        } else value
     }
 
     private fun parseCsvRows(text: String): List<List<String>> {
@@ -224,12 +250,8 @@ class PasswordVault(context: Context) :
                     if (i + 1 < text.length && text[i + 1] == '"') {
                         field.append('"')
                         i++
-                    } else {
-                        inQuotes = false
-                    }
-                } else {
-                    field.append(ch)
-                }
+                    } else inQuotes = false
+                } else field.append(ch)
             } else {
                 when (ch) {
                     '"' -> inQuotes = true
@@ -241,9 +263,7 @@ class PasswordVault(context: Context) :
                     '\n' -> {
                         currentRow.add(field.toString())
                         field.setLength(0)
-                        if (currentRow.any { it.isNotBlank() }) {
-                            result.add(currentRow.toList())
-                        }
+                        if (currentRow.any { it.isNotBlank() }) result.add(currentRow.toList())
                         currentRow.clear()
                     }
                     else -> field.append(ch)
@@ -253,9 +273,7 @@ class PasswordVault(context: Context) :
         }
         if (field.isNotEmpty() || currentRow.isNotEmpty()) {
             currentRow.add(field.toString())
-            if (currentRow.any { it.isNotBlank() }) {
-                result.add(currentRow.toList())
-            }
+            if (currentRow.any { it.isNotBlank() }) result.add(currentRow.toList())
         }
         return result
     }
