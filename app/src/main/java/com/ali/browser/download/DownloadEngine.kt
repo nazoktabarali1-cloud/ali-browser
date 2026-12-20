@@ -1,492 +1,367 @@
-package com.ali.browser.download
+package com.ali.browser
 
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
-import com.ali.browser.data.BrowserDb
-import com.ali.browser.data.DownloadRecord
-import com.ali.browser.data.DownloadStatus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import android.webkit.URLUtil
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.io.InputStream
+import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
-import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
-data class DownloadLiveMetrics(
+enum class DownloadStatus {
+    QUEUED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCELED
+}
+
+enum class DownloadCategory {
+    ALL, DOCUMENTS, MEDIA, ARCHIVES, APPS, OTHER
+}
+
+data class ActiveDownloadItem(
+    val id: Long,
+    val url: String,
+    val fileName: String,
+    val filePath: String,
+    val category: DownloadCategory,
+    val totalBytes: Long = 0L,
+    val downloadedBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
-    val etaSeconds: Long? = null
-)
-
-data class DownloadManagerUiState(
-    val records: List<DownloadRecord> = emptyList(),
-    val metricsById: Map<Long, DownloadLiveMetrics> = emptyMap(),
-    val maxConcurrentDownloads: Int = 3,
-    val speedLimitBytesPerSec: Long = 0L, // 0 = نامحدود
-    val autoRetryCount: Int = 2,
-    val downloadDirectoryPath: String = ""
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val sha256: String = "",
+    val errorMessage: String = "",
+    val retries: Int = 0
 )
 
 class DownloadEngine(
-    context: Context,
-    private val db: BrowserDb = BrowserDb.getInstance(context),
-    private val client: OkHttpClient = defaultHttpClient()
+    private val context: Context,
+    private val db: BrowserDb
 ) {
-    private val appCtx = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
 
-    private val jobs = ConcurrentHashMap<Long, Job>()
-    private val manualPauseIds = ConcurrentHashMap.newKeySet<Long>()
-    private val manualCancelIds = ConcurrentHashMap.newKeySet<Long>()
+    private val jobs = mutableMapOf<Long, Job>()
 
-    private var concurrencySemaphore = Semaphore(DEFAULT_MAX_CONCURRENT)
-
-    private val _state = MutableStateFlow(
-        DownloadManagerUiState(
-            downloadDirectoryPath = resolveDefaultDownloadDir(appCtx).absolutePath
-        )
-    )
-    val state: StateFlow<DownloadManagerUiState> = _state.asStateFlow()
+    val items = mutableStateListOf<ActiveDownloadItem>()
+    val speedLimitKbPerSec = mutableStateOf(0) // 0 = unlimited
+    val maxRetries = 3
 
     init {
-        refreshFromDb()
+        loadFromDb()
     }
 
-    fun refreshFromDb() {
-        scope.launch {
-            val records = db.getAllDownloads()
-            _state.update { current ->
-                val validIds = records.map { it.id }.toSet()
-                current.copy(
-                    records = records,
-                    metricsById = current.metricsById.filterKeys { it in validIds }
-                )
-            }
-        }
-    }
-
-    fun setMaxConcurrentDownloads(maxConcurrent: Int) {
-        val clamped = maxConcurrent.coerceIn(1, 6)
-        concurrencySemaphore = Semaphore(clamped)
-        _state.update { it.copy(maxConcurrentDownloads = clamped) }
-    }
-
-    fun setSpeedLimitBytesPerSec(bytesPerSec: Long) {
-        _state.update { it.copy(speedLimitBytesPerSec = bytesPerSec.coerceAtLeast(0L)) }
-    }
-
-    fun setDownloadDirectory(path: String) {
-        val clean = path.trim()
-        val dir = if (clean.isNotEmpty()) File(clean) else resolveDefaultDownloadDir(appCtx)
+    private fun downloadDir(): File {
+        val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         if (!dir.exists()) dir.mkdirs()
-        _state.update { it.copy(downloadDirectoryPath = dir.absolutePath) }
+        return dir
     }
 
-    suspend fun findDuplicateByUrl(url: String): DownloadRecord? = db.findDownloadByUrl(url)
-
-    fun enqueueDownload(
-        url: String,
-        suggestedFileName: String = "",
-        mimeType: String = "application/octet-stream",
-        expectedSha256: String = "",
-        allowDuplicate: Boolean = true,
-        highPriority: Boolean = false
-    ): Job = scope.launch {
-        val cleanUrl = url.trim()
-        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
-            !cleanUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            return@launch
+    fun detectCategory(fileName: String): DownloadCategory {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "pdf", "doc", "docx", "txt", "xls", "xlsx", "ppt", "pptx", "csv", "epub" -> DownloadCategory.DOCUMENTS
+            "mp4", "mkv", "avi", "webm", "mp3", "m4a", "wav", "flac", "jpg", "jpeg", "png", "webp", "gif" -> DownloadCategory.MEDIA
+            "zip", "rar", "7z", "tar", "gz" -> DownloadCategory.ARCHIVES
+            "apk", "xapk", "xpi" -> DownloadCategory.APPS
+            else -> DownloadCategory.OTHER
         }
+    }
 
-        if (!allowDuplicate) {
-            val existing = db.findDownloadByUrl(cleanUrl)
-            if (existing != null && existing.status == DownloadStatus.COMPLETED) {
-                return@launch
+    fun loadFromDb() {
+        val records = db.getDownloads()
+        items.clear()
+        records.forEach { r ->
+            val st = when (r.status) {
+                "COMPLETED" -> DownloadStatus.COMPLETED
+                "PAUSED" -> DownloadStatus.PAUSED
+                "FAILED" -> DownloadStatus.FAILED
+                "CANCELED" -> DownloadStatus.CANCELED
+                "DOWNLOADING" -> DownloadStatus.PAUSED
+                else -> DownloadStatus.QUEUED
             }
-        }
-
-        val targetDir = File(_state.value.downloadDirectoryPath).apply { mkdirs() }
-        val baseName = sanitizeFileName(
-            suggestedFileName.ifBlank { extractFileNameFromUrl(cleanUrl) }
-        )
-        val uniqueFile = resolveUniqueFile(targetDir, baseName)
-
-        val id = db.insertDownload(
-            DownloadRecord(
-                url = cleanUrl,
-                fileName = uniqueFile.name,
-                filePath = uniqueFile.absolutePath,
-                mimeType = mimeType.ifBlank { "application/octet-stream" },
-                status = DownloadStatus.QUEUED,
-                sha256 = expectedSha256.trim().lowercase(Locale.US)
-            )
-        )
-        refreshFromDb()
-        startWorker(id = id, expectedSha256 = expectedSha256, highPriority = highPriority)
-    }
-
-    fun pauseDownload(id: Long) {
-        manualPauseIds.add(id)
-        jobs.remove(id)?.cancel()
-        scope.launch {
-            val record = db.getAllDownloads().firstOrNull { it.id == id } ?: return@launch
-            val currentBytes = File(record.filePath).takeIf { it.exists() }?.length()
-                ?: record.downloadedBytes
-            db.updateDownloadProgress(
-                id = id,
-                downloadedBytes = currentBytes,
-                totalBytes = record.totalBytes,
-                status = DownloadStatus.PAUSED
-            )
-            clearMetric(id)
-            refreshFromDb()
-        }
-    }
-
-    fun resumeDownload(id: Long, highPriority: Boolean = true) {
-        manualPauseIds.remove(id)
-        manualCancelIds.remove(id)
-        scope.launch {
-            val record = db.getAllDownloads().firstOrNull { it.id == id } ?: return@launch
-            if (record.status == DownloadStatus.COMPLETED) return@launch
-            db.updateDownloadProgress(
-                id = id,
-                downloadedBytes = record.downloadedBytes,
-                totalBytes = record.totalBytes,
-                status = DownloadStatus.QUEUED,
-                errorMessage = ""
-            )
-            refreshFromDb()
-            startWorker(id = id, expectedSha256 = record.sha256, highPriority = highPriority)
-        }
-    }
-
-    fun cancelDownload(id: Long, deletePartialFile: Boolean = true) {
-        manualCancelIds.add(id)
-        manualPauseIds.remove(id)
-        jobs.remove(id)?.cancel()
-        scope.launch {
-            val record = db.getAllDownloads().firstOrNull { it.id == id }
-            if (record != null && deletePartialFile) {
-                runCatching { File(record.filePath).delete() }
-            }
-            db.updateDownloadProgress(
-                id = id,
-                downloadedBytes = if (deletePartialFile) 0L else (record?.downloadedBytes ?: 0L),
-                totalBytes = record?.totalBytes ?: -1L,
-                status = DownloadStatus.CANCELED
-            )
-            clearMetric(id)
-            refreshFromDb()
-        }
-    }
-
-    fun deleteDownloadRecord(id: Long, deleteFile: Boolean = false) {
-        jobs.remove(id)?.cancel()
-        scope.launch {
-            val record = db.getAllDownloads().firstOrNull { it.id == id }
-            if (record != null && deleteFile) {
-                runCatching { File(record.filePath).delete() }
-            }
-            db.deleteDownload(id)
-            clearMetric(id)
-            refreshFromDb()
-        }
-    }
-
-    fun cleanIncompleteFiles(): Int {
-        val current = _state.value.records
-        var cleaned = 0
-        current.forEach { rec ->
-            if (rec.status != DownloadStatus.COMPLETED) {
-                val file = File(rec.filePath)
-                if (file.exists() && file.delete()) {
-                    cleaned++
-                }
-            }
-        }
-        return cleaned
-    }
-
-    fun release() {
-        jobs.values.forEach { it.cancel() }
-        jobs.clear()
-        scope.cancel()
-    }
-
-    // -------------------------------------------------------------------------
-    // اجرای واقعی دانلود در صف با پشتیبانی از Range Resume و محدودیت سرعت
-    // -------------------------------------------------------------------------
-
-    private fun startWorker(id: Long, expectedSha256: String, highPriority: Boolean) {
-        jobs[id]?.cancel()
-        val job = scope.launch {
-            if (!highPriority) {
-                delay(150L)
-            }
-            concurrencySemaphore.withPermit {
-                executeDownloadWithRetry(id, expectedSha256)
-            }
-        }
-        jobs[id] = job
-    }
-
-    private suspend fun executeDownloadWithRetry(id: Long, expectedSha256: String) {
-        val maxRetries = _state.value.autoRetryCount.coerceAtLeast(0)
-        var attempt = 0
-
-        while (true) {
-            if (manualCancelIds.contains(id) || manualPauseIds.contains(id)) return
-
-            val record = db.getAllDownloads().firstOrNull { it.id == id } ?: return
-            val targetFile = File(record.filePath)
-            targetFile.parentFile?.mkdirs()
-
-            val existingBytes = if (targetFile.exists()) targetFile.length() else 0L
-            db.updateDownloadProgress(
-                id = id,
-                downloadedBytes = existingBytes,
-                totalBytes = record.totalBytes,
-                status = DownloadStatus.RUNNING,
-                errorMessage = ""
-            )
-            refreshFromDb()
-
-            try {
-                val result = streamDownload(
-                    id = id,
-                    url = record.url,
-                    targetFile = targetFile,
-                    existingBytes = existingBytes,
-                    previousTotalBytes = record.totalBytes
+            items.add(
+                ActiveDownloadItem(
+                    id = r.id,
+                    url = r.url,
+                    fileName = r.fileName,
+                    filePath = r.filePath,
+                    category = detectCategory(r.fileName),
+                    totalBytes = r.totalBytes,
+                    downloadedBytes = r.downloadedBytes,
+                    status = st,
+                    sha256 = r.sha256
                 )
-
-                if (manualPauseIds.contains(id) || manualCancelIds.contains(id)) return
-
-                val computedHash = computeSha256(targetFile)
-                val expected = expectedSha256.trim().lowercase(Locale.US)
-                if (expected.isNotEmpty() && !computedHash.equals(expected, ignoreCase = true)) {
-                    throw IOException("SHA-256 mismatch (expected $expected, got$computedHash)")
-                }
-
-                db.updateDownloadProgress(
-                    id = id,
-                    downloadedBytes = targetFile.length(),
-                    totalBytes = result.totalBytes.takeIf { it > 0L } ?: targetFile.length(),
-                    status = DownloadStatus.COMPLETED,
-                    errorMessage = "",
-                    sha256 = computedHash
-                )
-                clearMetric(id)
-                refreshFromDb()
-                return
-            } catch (e: Exception) {
-                if (manualPauseIds.contains(id) || manualCancelIds.contains(id)) return
-
-                attempt++
-                if (attempt <= maxRetries) {
-                    val backoffMs = (attempt * 1500L).coerceAtMost(6000L)
-                    db.updateDownloadProgress(
-                        id = id,
-                        downloadedBytes = targetFile.takeIf { it.exists() }?.length() ?: existingBytes,
-                        totalBytes = record.totalBytes,
-                        status = DownloadStatus.QUEUED,
-                        errorMessage = "Retry $attempt/$maxRetries:${e.message.orEmpty().take(120)}"
-                    )
-                    refreshFromDb()
-                    delay(backoffMs)
-                } else {
-                    db.updateDownloadProgress(
-                        id = id,
-                        downloadedBytes = targetFile.takeIf { it.exists() }?.length() ?: existingBytes,
-                        totalBytes = record.totalBytes,
-                        status = DownloadStatus.FAILED,
-                        errorMessage = (e.message ?: "Download failed").take(180)
-                    )
-                    clearMetric(id)
-                    refreshFromDb()
-                    return
-                }
-            }
+            )
         }
     }
 
-    private data class StreamResult(val totalBytes: Long)
-
-    private fun streamDownload(
-        id: Long,
-        url: String,
-        targetFile: File,
-        existingBytes: Long,
-        previousTotalBytes: Long
-    ): StreamResult {
-        val reqBuilder = Request.Builder().url(url)
-        if (existingBytes > 0L) {
-            reqBuilder.header("Range", "bytes=$existingBytes-")
-        }
-
-        client.newCall(reqBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful && response.code != 206) {
-                throw IOException("HTTP ${response.code}")
-            }
-
-            val isResume = response.code == 206 && existingBytes > 0L
-            val appendMode = isResume
-            val body = response.body ?: throw IOException("Empty response body")
-            val contentLength = body.contentLength()
-            val totalBytes = when {
-                isResume && contentLength > 0L -> existingBytes + contentLength
-                contentLength > 0L -> contentLength
-                else -> previousTotalBytes
-            }
-
-            val buffer = ByteArray(STREAM_BUFFER_SIZE)
-            var totalWritten = if (appendMode) existingBytes else 0L
-            var windowBytes = 0L
-            var windowStartMs = System.currentTimeMillis()
-            var lastUiUpdateMs = windowStartMs
-
-            FileOutputStream(targetFile, appendMode).use { out ->
-                body.byteStream().use { input: InputStream ->
-                    while (true) {
-                        if (manualPauseIds.contains(id) || manualCancelIds.contains(id)) {
-                            throw IOException("Interrupted by user")
-                        }
-
-                        val read = input.read(buffer)
-                        if (read == -1) break
-
-                        out.write(buffer, 0, read)
-                        totalWritten += read
-                        windowBytes += read
-
-                        val now = System.currentTimeMillis()
-                        val elapsedWindowMs = (now - windowStartMs).coerceAtLeast(1L)
-
-                        val speedLimit = _state.value.speedLimitBytesPerSec
-                        if (speedLimit > 0L && elapsedWindowMs < 1000L) {
-                            val expectedMs = (windowBytes * 1000L) / speedLimit
-                            if (expectedMs > elapsedWindowMs) {
-                                Thread.sleep((expectedMs - elapsedWindowMs).coerceAtMost(250L))
-                            }
-                        }
-
-                        if (now - lastUiUpdateMs >= 500L) {
-                            val speed = (windowBytes * 1000L) / elapsedWindowMs
-                            val eta = if (totalBytes > totalWritten && speed > 0L) {
-                                (totalBytes - totalWritten) / speed
-                            } else {
-                                null
-                            }
-                            updateMetric(id, DownloadLiveMetrics(speed, eta))
-                            scope.launch {
-                                db.updateDownloadProgress(
-                                    id = id,
-                                    downloadedBytes = totalWritten,
-                                    totalBytes = totalBytes,
-                                    status = DownloadStatus.RUNNING
-                                )
-                                refreshFromDb()
-                            }
-                            windowBytes = 0L
-                            windowStartMs = now
-                            lastUiUpdateMs = now
-                        }
-                    }
-                }
-                out.flush()
-            }
-
-            return StreamResult(totalBytes = totalBytes)
-        }
-    }
-
-    private fun updateMetric(id: Long, metrics: DownloadLiveMetrics) {
-        _state.update { current ->
-            current.copy(metricsById = current.metricsById + (id to metrics))
-        }
-    }
-
-    private fun clearMetric(id: Long) {
-        _state.update { current ->
-            current.copy(metricsById = current.metricsById - id)
-        }
-    }
-
-    private fun computeSha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { inp ->
-            val buf = ByteArray(STREAM_BUFFER_SIZE)
-            while (true) {
-                val n = inp.read(buf)
-                if (n == -1) break
-                digest.update(buf, 0, n)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private fun sanitizeFileName(raw: String): String =
-        raw.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "download.bin" }
-
-    private fun extractFileNameFromUrl(url: String): String {
-        val clean = url.substringBefore("?").substringAfterLast("/").trim()
-        return if (clean.isNotEmpty() && clean.length <= 140) clean else "download.bin"
-    }
-
-    private fun resolveUniqueFile(dir: File, baseName: String): File {
-        var candidate = File(dir, baseName)
-        if (!candidate.exists()) return candidate
-
-        val dotIdx = baseName.lastIndexOf('.')
-        val stem = if (dotIdx > 0) baseName.substring(0, dotIdx) else baseName
-        val ext = if (dotIdx > 0) baseName.substring(dotIdx) else ""
+    private fun makeUniqueFileName(rawName: String): String {
+        val safe = rawName.ifBlank { "download_${System.currentTimeMillis()}" }
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val dir = downloadDir()
+        var candidate = safe
         var counter = 1
-        while (candidate.exists()) {
-            candidate = File(dir, "$stem ($counter)$ext")
+        val dot = safe.lastIndexOf('.')
+        val base = if (dot > 0) safe.substring(0, dot) else safe
+        val ext = if (dot > 0) safe.substring(dot) else ""
+        while (File(dir, candidate).exists() && items.any { it.fileName == candidate && it.status == DownloadStatus.COMPLETED }) {
+            candidate = "${base}_($counter)$ext"
             counter++
         }
         return candidate
     }
 
-    companion object {
-        private const val DEFAULT_MAX_CONCURRENT = 3
-        private const val STREAM_BUFFER_SIZE = 16 * 1024
+    fun enqueue(url: String, suggestedName: String? = null, mimeType: String? = null): Boolean {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) return false
 
-        @Suppress("DEPRECATION")
-        fun resolveDefaultDownloadDir(context: Context): File {
-            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val target = File(publicDownloads, "AliBrowser")
-            return if (runCatching { target.mkdirs() || target.exists() }.getOrDefault(false)) {
-                target
-            } else {
-                File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "downloads")
-                    .apply { mkdirs() }
+        val guessed = suggestedName?.takeIf { it.isNotBlank() }
+            ?: URLUtil.guessFileName(cleanUrl, null, mimeType)
+        val fileName = makeUniqueFileName(guessed)
+        val targetFile = File(downloadDir(), fileName)
+
+        val id = db.addDownload(cleanUrl, fileName, targetFile.absolutePath, "QUEUED")
+        val item = ActiveDownloadItem(
+            id = id,
+            url = cleanUrl,
+            fileName = fileName,
+            filePath = targetFile.absolutePath,
+            category = detectCategory(fileName),
+            status = DownloadStatus.QUEUED
+        )
+        items.add(0, item)
+        startDownload(id)
+        return true
+    }
+
+    fun startDownload(id: Long) {
+        val existingJob = jobs[id]
+        if (existingJob?.isActive == true) return
+        val item = items.firstOrNull { it.id == id } ?: return
+        if (item.status == DownloadStatus.COMPLETED) return
+
+        updateItem(id) { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = "") }
+        persistItem(id)
+
+        val job = scope.launch {
+            runDownloadLoop(id)
+        }
+        jobs[id] = job
+    }
+
+    private suspend fun runDownloadLoop(id: Long) {
+        var current = items.firstOrNull { it.id == id } ?: return
+        val file = File(current.filePath)
+        var attempt = current.retries
+
+        while (attempt <= maxRetries) {
+            try {
+                val existingLen = if (file.exists()) file.length() else 0L
+                val reqBuilder = Request.Builder().url(current.url)
+                if (existingLen > 0L) {
+                    reqBuilder.header("Range", "bytes=$existingLen-")
+                }
+
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Empty body")
+                    val isResume = resp.code == 206 && existingLen > 0L
+                    val contentLength = body.contentLength()
+                    val total = when {
+                        isResume && contentLength > 0L -> existingLen + contentLength
+                        contentLength > 0L -> contentLength
+                        else -> current.totalBytes
+                    }
+
+                    var downloaded = if (isResume) existingLen else 0L
+                    val raf = RandomAccessFile(file, "rw")
+                    try {
+                        raf.seek(downloaded)
+                        val buffer = ByteArray(16 * 1024)
+                        val input = body.byteStream()
+                        var lastTick = System.currentTimeMillis()
+                        var bytesSinceTick = 0L
+
+                        while (currentCoroutineContext().isActive) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            raf.write(buffer, 0, read)
+                            downloaded += read
+                            bytesSinceTick += read
+
+                            val limitKb = speedLimitKbPerSec.value
+                            if (limitKb > 0) {
+                                val expectedMs = (read * 1000L) / (limitKb * 1024L)
+                                if (expectedMs > 0) delay(expectedMs)
+                            }
+
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastTick
+                            if (elapsed >= 350L) {
+                                val speed = (bytesSinceTick * 1000L) / max(elapsed, 1L)
+                                updateItem(id) {
+                                    it.copy(
+                                        downloadedBytes = downloaded,
+                                        totalBytes = total,
+                                        speedBytesPerSec = speed,
+                                        status = DownloadStatus.DOWNLOADING
+                                    )
+                                }
+                                lastTick = now
+                                bytesSinceTick = 0L
+                            }
+                        }
+                    } finally {
+                        raf.close()
+                    }
+
+                    if (!currentCoroutineContext().isActive) {
+                        return
+                    }
+
+                    val hash = computeSha256(file)
+                    updateItem(id) {
+                        it.copy(
+                            downloadedBytes = file.length(),
+                            totalBytes = max(total, file.length()),
+                            speedBytesPerSec = 0L,
+                            status = DownloadStatus.COMPLETED,
+                            sha256 = hash
+                        )
+                    }
+                    persistItem(id)
+                    return
+                }
+            } catch (_: CancellationException) {
+                return
+            } catch (e: Exception) {
+                attempt++
+                if (attempt > maxRetries) {
+                    updateItem(id) {
+                        it.copy(
+                            status = DownloadStatus.FAILED,
+                            speedBytesPerSec = 0L,
+                            errorMessage = e.message ?: "Error",
+                            retries = attempt
+                        )
+                    }
+                    persistItem(id)
+                    return
+                }
+                delay(1200L * attempt)
+                current = items.firstOrNull { it.id == id } ?: return
             }
         }
+    }
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+    fun pause(id: Long) {
+        jobs[id]?.cancel()
+        jobs.remove(id)
+        updateItem(id) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+        persistItem(id)
+    }
+
+    fun cancel(id: Long) {
+        jobs[id]?.cancel()
+        jobs.remove(id)
+        val item = items.firstOrNull { it.id == id } ?: return
+        try {
+            File(item.filePath).delete()
+        } catch (_: Exception) {
+        }
+        updateItem(id) { it.copy(status = DownloadStatus.CANCELED, speedBytesPerSec = 0L, downloadedBytes = 0L) }
+        persistItem(id)
+    }
+
+    fun remove(id: Long, deleteFile: Boolean = true) {
+        jobs[id]?.cancel()
+        jobs.remove(id)
+        val item = items.firstOrNull { it.id == id }
+        if (deleteFile && item != null) {
+            try {
+                File(item.filePath).delete()
+            } catch (_: Exception) {
+            }
+        }
+        db.deleteDownload(id)
+        items.removeAll { it.id == id }
+    }
+
+    fun clearIncomplete() {
+        val toRemove = items.filter {
+            it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELED
+        }.map { it.id }
+        toRemove.forEach { remove(it, deleteFile = true) }
+    }
+
+    private fun updateItem(id: Long, transform: (ActiveDownloadItem) -> ActiveDownloadItem) {
+        val idx = items.indexOfFirst { it.id == id }
+        if (idx >= 0) items[idx] = transform(items[idx])
+    }
+
+    private fun persistItem(id: Long) {
+        val item = items.firstOrNull { it.id == id } ?: return
+        val cv = android.content.ContentValues().apply {
+            put("total_bytes", item.totalBytes)
+            put("downloaded_bytes", item.downloadedBytes)
+            put("status", item.status.name)
+            put("sha256", item.sha256)
+        }
+        db.writableDatabase.update(BrowserDb.TBL_DOWNLOADS, cv, "id=?", arrayOf(id.toString()))
+    }
+
+    private fun computeSha256(file: File): String {
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(8192)
+                while (true) {
+                    val r = fis.read(buf)
+                    if (r <= 0) break
+                    md.update(buf, 0, r)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }.take(16) + "…"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun release() {
+        scope.cancel()
+    }
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val units = arrayOf("B", "KB", "MB", "GB")
+    var value = bytes.toDouble()
+    var unitIdx = 0
+    while (value >= 1024.0 && unitIdx < units.lastIndex) {
+        value /= 1024.0
+        unitIdx++
+    }
+    return "%.1f %s".format(value, units[unitIdx])
+}
+
+fun formatEta(total: Long, downloaded: Long, speed: Long): String {
+    if (total <= 0L || speed <= 0L || downloaded >= total) return "--"
+    val sec = (total - downloaded) / speed
+    return when {
+        sec < 60 -> "${sec}s"
+        sec < 3600 -> "${sec / 60}m ${sec % 60}s"
+        else -> "${sec / 3600}h ${(sec % 3600) / 60}m"
     }
 }
