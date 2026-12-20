@@ -59,7 +59,8 @@ data class BrowserPrefs(
     val downloadDirUri: String = "",
     val autoSleepMinutes: Int = 0,
     val showQuickBookmarkBar: Boolean = true,
-    val gridTabView: Boolean = true
+    val gridTabView: Boolean = true,
+    val bottomAddressBar: Boolean = true
 )
 
 object Phase1BrowserData {
@@ -122,7 +123,8 @@ object Phase1BrowserData {
             downloadDirUri = sp.getString("download_dir_uri", "") ?: "",
             autoSleepMinutes = sp.getInt("auto_sleep_min", 0),
             showQuickBookmarkBar = sp.getBoolean("show_bm_bar", true),
-            gridTabView = sp.getBoolean("grid_tab_view", true)
+            gridTabView = sp.getBoolean("grid_tab_view", true),
+            bottomAddressBar = sp.getBoolean("bottom_address_bar", true)
         )
     }
 
@@ -142,6 +144,7 @@ object Phase1BrowserData {
             .putInt("auto_sleep_min", prefs.autoSleepMinutes)
             .putBoolean("show_bm_bar", prefs.showQuickBookmarkBar)
             .putBoolean("grid_tab_view", prefs.gridTabView)
+            .putBoolean("bottom_address_bar", prefs.bottomAddressBar)
             .apply()
     }
 
