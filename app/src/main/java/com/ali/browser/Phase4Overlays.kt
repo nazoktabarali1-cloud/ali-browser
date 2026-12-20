@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -192,6 +194,48 @@ fun PasswordVaultOverlay(
     var editingEntry by remember { mutableStateOf<PasswordEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
 
+    val importCsvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val csv = context.contentResolver.openInputStream(uri)
+                    ?.bufferedReader(Charsets.UTF_8)
+                    ?.use { it.readText() }
+                    .orEmpty()
+                val count = vault.importFromCsv(csv)
+                tick++
+                Toast.makeText(
+                    context,
+                    if (isPersian) "$count رمز عبور با موفقیت وارد شد" else "Imported $count passwords",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (e: Exception) {
+                Toast.makeText(context, "Import error: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val csv = vault.exportToCsv()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(csv.toByteArray(Charsets.UTF_8))
+                }
+                Toast.makeText(
+                    context,
+                    if (isPersian) "فایل CSV رمزها ذخیره شد" else "Passwords CSV exported",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: Exception) {
+                Toast.makeText(context, "Export error: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     val entries = remember(searchQuery, tick) { vault.getAllEntries(searchQuery) }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -207,6 +251,16 @@ fun PasswordVaultOverlay(
                     fontWeight = FontWeight.Bold
                 )
                 Row {
+                    IconButton(onClick = {
+                        importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"))
+                    }) {
+                        Icon(Icons.Default.FileUpload, contentDescription = "Import CSV")
+                    }
+                    IconButton(onClick = {
+                        exportCsvLauncher.launch("ali-browser-passwords.csv")
+                    }) {
+                        Icon(Icons.Default.FileDownload, contentDescription = "Export CSV")
+                    }
                     IconButton(onClick = { showAddDialog = true }) {
                         Icon(Icons.Default.Add, contentDescription = "Add Password")
                     }
@@ -215,6 +269,14 @@ fun PasswordVaultOverlay(
                     }
                 }
             }
+
+            Text(
+                text = if (isPersian) "پشتیبانی از وارد کردن فایل CSV خروجی Chrome / Edge / Firefox لپ‌تاپ"
+                else "Supports importing Chrome / Edge / Firefox CSV from laptop",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
 
             OutlinedTextField(
                 value = searchQuery,
