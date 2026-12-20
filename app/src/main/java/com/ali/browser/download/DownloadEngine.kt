@@ -3,6 +3,8 @@ package com.ali.browser
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
+import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,36 @@ class DownloadEngine(
         val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         if (!dir.exists()) dir.mkdirs()
         return dir
+    }
+
+    private fun copyToSafFolderIfConfigured(localFile: File, displayName: String): String? {
+        val uriStr = Phase1BrowserData.loadPrefs(context).downloadDirUri
+        if (uriStr.isBlank()) return null
+        return try {
+            val treeUri = Uri.parse(uriStr)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            val createdUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                mime,
+                displayName
+            ) ?: return null
+
+            context.contentResolver.openOutputStream(createdUri)?.use { out ->
+                FileInputStream(localFile).use { input ->
+                    input.copyTo(out)
+                }
+            } ?: return null
+
+            createdUri.toString()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun detectCategory(fileName: String): DownloadCategory {
@@ -232,8 +264,12 @@ class DownloadEngine(
                     }
 
                     val hash = computeSha256(file)
+                    val safUri = copyToSafFolderIfConfigured(file, current.fileName)
+                    val finalPath = safUri ?: file.absolutePath
+
                     updateItem(id) {
                         it.copy(
+                            filePath = finalPath,
                             downloadedBytes = file.length(),
                             totalBytes = max(total, file.length()),
                             speedBytesPerSec = 0L,
@@ -278,7 +314,7 @@ class DownloadEngine(
         jobs.remove(id)
         val item = items.firstOrNull { it.id == id } ?: return
         try {
-            File(item.filePath).delete()
+            if (!item.filePath.startsWith("content://")) File(item.filePath).delete()
         } catch (_: Exception) {
         }
         updateItem(id) { it.copy(status = DownloadStatus.CANCELED, speedBytesPerSec = 0L, downloadedBytes = 0L) }
@@ -291,7 +327,7 @@ class DownloadEngine(
         val item = items.firstOrNull { it.id == id }
         if (deleteFile && item != null) {
             try {
-                File(item.filePath).delete()
+                if (!item.filePath.startsWith("content://")) File(item.filePath).delete()
             } catch (_: Exception) {
             }
         }
@@ -314,6 +350,7 @@ class DownloadEngine(
     private fun persistItem(id: Long) {
         val item = items.firstOrNull { it.id == id } ?: return
         val cv = android.content.ContentValues().apply {
+            put("file_path", item.filePath)
             put("total_bytes", item.totalBytes)
             put("downloaded_bytes", item.downloadedBytes)
             put("status", item.status.name)
