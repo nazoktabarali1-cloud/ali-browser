@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -40,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -50,6 +52,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -67,8 +72,15 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 private enum class ActiveOverlay {
-    NONE, TABS, BOOKMARKS, HISTORY, DOWNLOADS, SETTINGS, READER,
-    PRIVACY, PASSWORDS, EXTENSIONS, AI, SYNC, CLOUD_SYNC
+    NONE, TOOLS_HUB, TABS, BOOKMARKS, HISTORY, DOWNLOADS, SETTINGS, READER,
+    PRIVACY, PASSWORDS, EXTENSIONS, AI, SYNC, CLOUD_SYNC,
+    OFFLINE_PAGES, READING_LIST, WEB_CLIPS, DEVTOOLS_MINI, SITE_DATA,
+    USERSCRIPTS, RSS_READER, LINK_SANITIZER, WORKSPACES, COLLECTIONS,
+    UA_SWITCHER, BROWSING_STATS, FOCUS_TIMER, PASSWORD_GEN, FULL_BACKUP,
+    DEV_TOOLBOX, SCRATCHPAD, CLIPBOARD_HISTORY, NETWORK_DIAG, COOKIE_INSPECTOR,
+    UNIT_CONVERTER, REGEX_TESTER, TURBO_DOWNLOADER, ADBLOCK_FILTERS,
+    HTTP_LAB, MEDIA_EXTRACTOR, SECURITY_AUDIT, WEBSOCKET_LAB, DNS_LOOKUP,
+    PAGE_ARCHIVE, DOM_VIEWER, PERF_BENCHMARK
 }
 
 class MainActivity : ComponentActivity() {
@@ -89,7 +101,6 @@ class MainActivity : ComponentActivity() {
         passwordVault = PasswordVault(this)
         ttsReader = TtsReader(this)
 
-        // Connect real GeckoView AutoFill to PasswordVault
         val runtime = GeckoEngine.getRuntime(this)
         runtime.autocompleteStorageDelegate = BrowserAutofillDelegate(passwordVault)
 
@@ -113,8 +124,22 @@ class MainActivity : ComponentActivity() {
                 permStore = permStore,
                 passwordVault = passwordVault,
                 ttsReader = ttsReader,
-                onEnterPip = { enterBrowserPip() }
+                onEnterPip = { enterBrowserPip() },
+                onFullScreenChanged = { isFs -> applyFullScreenMode(isFs) }
             )
+        }
+    }
+
+    private fun applyFullScreenMode(enabled: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -144,6 +169,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        DownloadForegroundService.stop(this)
         ttsReader.release()
         downloadEngine.release()
         super.onDestroy()
@@ -155,7 +181,7 @@ private suspend fun extractReadableText(url: String): String = withContext(Dispa
         val client = OkHttpClient()
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Android) AliBrowser/1.0.0")
+            .header("User-Agent", "Mozilla/5.0 (Android) AliBrowser/1.2.0")
             .build()
         client.newCall(req).execute().use { resp ->
             val html = resp.body?.string().orEmpty()
@@ -190,10 +216,23 @@ private fun AliBrowserApp(
     permStore: SitePermissionsStore,
     passwordVault: PasswordVault,
     ttsReader: TtsReader,
-    onEnterPip: () -> Unit
+    onEnterPip: () -> Unit,
+    onFullScreenChanged: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // v1.2.0 Stores
+    val offlineStore = remember { OfflinePagesStore(context) }
+    val pinManager = remember { PinLockManager(context) }
+    val readingListStore = remember { ReadingListStore(context) }
+    val webClipsStore = remember { WebClipsStore(context) }
+    val userscriptsStore = remember { UserscriptsStore(context) }
+    val rssFeedStore = remember { RssFeedStore(context) }
+    val workspacesStore = remember { WorkspacesStore(context) }
+    val collectionsStore = remember { CollectionsStore(context) }
+    val uaStore = remember { UserAgentStore(context) }
+    val clipboardHistoryStore = remember { ClipboardHistoryStore(context) }
 
     var prefs by remember { mutableStateOf(Phase1BrowserData.loadPrefs(context)) }
     var shortcuts by remember { mutableStateOf(Phase1BrowserData.loadShortcuts(context)) }
@@ -208,6 +247,11 @@ private fun AliBrowserApp(
     var whitelistTick by remember { mutableStateOf(0) }
     var showAddShortcutDialog by remember { mutableStateOf(false) }
     var showFireConfirm by remember { mutableStateOf(false) }
+    var showPinUnlockForPasswords by remember { mutableStateOf(false) }
+    var showPinSetupDialog by remember { mutableStateOf(false) }
+
+    var isFullScreen by remember { mutableStateOf(false) }
+    var contextMenuPayload by remember { mutableStateOf<ContextMenuPayload?>(null) }
 
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
@@ -229,6 +273,29 @@ private fun AliBrowserApp(
     val isCurrentWhitelisted = remember(currentTab?.url, whitelistTick) {
         val u = currentTab?.url.orEmpty()
         u.isNotBlank() && permStore.isHostWhitelisted(u)
+    }
+
+    LaunchedEffect(Unit) {
+        var wasRunning = false
+        while (true) {
+            val activeList = downloadEngine.items.filter { it.status == DownloadStatus.DOWNLOADING }
+            if (activeList.isNotEmpty()) {
+                val first = activeList.first()
+                val pct = if (first.totalBytes > 0L) {
+                    ((first.downloadedBytes * 100L) / first.totalBytes).toInt().coerceIn(0, 99)
+                } else 0
+                val title = if (activeList.size == 1) first.fileName
+                else if (prefs.isPersian) "در حال دانلود ${activeList.size} فایل..."
+                else "Downloading ${activeList.size} files..."
+                val detail = "${formatBytes(first.downloadedBytes)} / ${if (first.totalBytes > 0) formatBytes(first.totalBytes) else "?"} • ${formatBytes(first.speedBytesPerSec)}/s"
+                DownloadForegroundService.updateProgress(context, title, detail, pct)
+                wasRunning = true
+            } else if (wasRunning) {
+                DownloadForegroundService.stop(context)
+                wasRunning = false
+            }
+            delay(800L)
+        }
     }
 
     fun updatePrefs(next: BrowserPrefs) {
@@ -324,7 +391,7 @@ private fun AliBrowserApp(
     }
 
     LaunchedEffect(omniboxInput) {
-        if (showOmnibox && omniboxInput.length >= 2) {
+        if (showOmnibox && omniboxInput.length >= 2 && !omniboxInput.startsWith("!")) {
             webSuggestions = Phase1BrowserData.fetchSearchSuggestions(omniboxInput)
         } else {
             webSuggestions = emptyList()
@@ -332,8 +399,12 @@ private fun AliBrowserApp(
     }
 
     fun navigateInTab(tabId: String, rawInput: String) {
-        val target = if (rawInput.startsWith("view-source:", true)) rawInput.trim()
-        else Phase1BrowserData.buildTargetUrl(rawInput, prefs.searchEngineId)
+        val bangTarget = CustomSearchEngines.resolveBangOrNull(rawInput)
+        val target = when {
+            bangTarget != null -> bangTarget
+            rawInput.startsWith("view-source:", true) || rawInput.startsWith("file://", true) -> rawInput.trim()
+            else -> Phase1BrowserData.buildTargetUrl(rawInput, prefs.searchEngineId)
+        }
         if (target.isBlank()) return
         tabManager.updateTab(tabId) { it.copy(url = target, isSleeping = false) }
         val tab = tabManager.tabs.firstOrNull { it.id == tabId }
@@ -384,8 +455,17 @@ private fun AliBrowserApp(
         )
     }
 
-    BackHandler(enabled = activeOverlay != ActiveOverlay.NONE || showOmnibox || showFindBar || (currentTab?.canGoBack == true)) {
+    BackHandler(
+        enabled = isFullScreen || contextMenuPayload != null || activeOverlay != ActiveOverlay.NONE ||
+            showOmnibox || showFindBar || (currentTab?.canGoBack == true)
+    ) {
         when {
+            isFullScreen -> {
+                currentTab?.session?.exitFullScreen()
+                isFullScreen = false
+                onFullScreenChanged(false)
+            }
+            contextMenuPayload != null -> contextMenuPayload = null
             showOmnibox -> showOmnibox = false
             showFindBar -> {
                 showFindBar = false
@@ -496,7 +576,6 @@ private fun AliBrowserApp(
                         modifier = Modifier.size(34.dp)
                     ) { Icon(Icons.Default.Home, contentDescription = "Home") }
 
-                    // Address bar with horizontal swipe gesture to switch tabs
                     Surface(
                         modifier = Modifier
                             .weight(1f)
@@ -542,7 +621,7 @@ private fun AliBrowserApp(
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 Text(
                                     text = currentTab?.url?.ifBlank {
-                                        if (prefs.isPersian) "جستجو یا آدرس وب..." else "Search or type URL..."
+                                        if (prefs.isPersian) "جستجو، آدرس یا !yt..." else "Search, URL or !yt..."
                                     } ?: "",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -562,7 +641,6 @@ private fun AliBrowserApp(
                         }
                     }
 
-                    // Fire Button (quick clear)
                     IconButton(
                         onClick = { showFireConfirm = true },
                         modifier = Modifier.size(34.dp)
@@ -575,7 +653,6 @@ private fun AliBrowserApp(
                         )
                     }
 
-                    // Tab counter
                     Box(
                         modifier = Modifier
                             .size(32.dp)
@@ -599,6 +676,11 @@ private fun AliBrowserApp(
                             Icon(Icons.Default.MoreVert, contentDescription = "Menu")
                         }
                         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (prefs.isPersian) "مرکز ابزارهای پیشرفته (۳۰+ ابزار)" else "Tools Hub (30+ Tools)", fontWeight = FontWeight.Bold) },
+                                leadingIcon = { Icon(Icons.Default.Apps, null, tint = MaterialTheme.colorScheme.primary) },
+                                onClick = { showMenu = false; activeOverlay = ActiveOverlay.TOOLS_HUB }
+                            )
                             DropdownMenuItem(
                                 text = { Text(if (prefs.isPersian) "همگام‌سازی ابری (Cloud Sync)" else "Cloud Sync") },
                                 leadingIcon = { Icon(Icons.Default.CloudSync, null, tint = MaterialTheme.colorScheme.primary) },
@@ -635,12 +717,6 @@ private fun AliBrowserApp(
                                         currentTab?.session?.settings?.useTrackingProtection =
                                             permStore.isAdTrackerBlockEnabled() && !next
                                         currentTab?.session?.reload()
-                                        Toast.makeText(
-                                            context,
-                                            if (next) (if (prefs.isPersian) "این سایت به لیست مجاز اضافه شد" else "Site whitelisted")
-                                            else (if (prefs.isPersian) "مسدودکننده دوباره فعال شد" else "AdBlock re-enabled"),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
                                     }
                                 )
                             }
@@ -688,29 +764,41 @@ private fun AliBrowserApp(
                                 leadingIcon = { Icon(Icons.Default.Download, null) },
                                 onClick = { showMenu = false; activeOverlay = ActiveOverlay.DOWNLOADS }
                             )
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text(if (prefs.isPersian) "امنیت و مجوزهای سایت" else "Privacy & Permissions") },
-                                leadingIcon = { Icon(Icons.Default.Shield, null) },
-                                onClick = { showMenu = false; activeOverlay = ActiveOverlay.PRIVACY }
-                            )
                             DropdownMenuItem(
                                 text = { Text(if (prefs.isPersian) "مدیریت رمزهای عبور" else "Passwords") },
                                 leadingIcon = { Icon(Icons.Default.Key, null) },
-                                onClick = { showMenu = false; activeOverlay = ActiveOverlay.PASSWORDS }
+                                onClick = {
+                                    showMenu = false
+                                    if (pinManager.isPinSet()) showPinUnlockForPasswords = true
+                                    else activeOverlay = ActiveOverlay.PASSWORDS
+                                }
                             )
                             DropdownMenuItem(
                                 text = { Text(if (prefs.isPersian) "افزونه‌ها (XPI / AMO)" else "Extensions") },
                                 leadingIcon = { Icon(Icons.Default.Extension, null) },
                                 onClick = { showMenu = false; activeOverlay = ActiveOverlay.EXTENSIONS }
                             )
-                            DropdownMenuItem(
-                                text = { Text(if (prefs.isPersian) "همگام‌سازی E2EE و مانیتور" else "Sync, RAM & Updates") },
-                                leadingIcon = { Icon(Icons.Default.Sync, null) },
-                                onClick = { showMenu = false; activeOverlay = ActiveOverlay.SYNC }
-                            )
                             if (!currentTab?.url.isNullOrBlank()) {
                                 HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text(if (prefs.isPersian) "ذخیره‌ی صفحه آفلاین" else "Save Page Offline") },
+                                    leadingIcon = { Icon(Icons.Default.OfflinePin, null) },
+                                    onClick = {
+                                        showMenu = false
+                                        val u = currentTab?.url.orEmpty()
+                                        val title = currentTab?.title.orEmpty()
+                                        if (u.startsWith("http", true)) {
+                                            scope.launch {
+                                                val res = offlineStore.savePage(title, u)
+                                                res.onSuccess {
+                                                    Toast.makeText(context, if (prefs.isPersian) "صفحه آفلاین ذخیره شد" else "Saved offline", Toast.LENGTH_SHORT).show()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(context, "Error: ${err.message}", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text(if (prefs.isPersian) "جستجو در صفحه" else "Find in page") },
                                     leadingIcon = { Icon(Icons.Default.FindInPage, null) },
@@ -736,42 +824,21 @@ private fun AliBrowserApp(
                                     onClick = { showMenu = false; saveOrPrintPdf() }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text(if (prefs.isPersian) "مشاهده سورس صفحه" else "View Source") },
-                                    leadingIcon = { Icon(Icons.Default.Code, null) },
+                                    text = { Text(if (prefs.isPersian) "کپی لینک تمیز (بدون ردیابی)" else "Copy Clean Link") },
+                                    leadingIcon = { Icon(Icons.Default.CleaningServices, null) },
                                     onClick = {
                                         showMenu = false
-                                        val u = currentTab?.url.orEmpty()
-                                        if (!u.startsWith("view-source:")) {
-                                            tabManager.createTab(url = "view-source:$u", title = "Source: ${currentTab?.title}", makeActive = true)
-                                        }
+                                        val clean = LinkSanitizer.clean(currentTab?.url.orEmpty())
+                                        clipboardHistoryStore.add(clean)
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("url", clean))
+                                        Toast.makeText(context, if (prefs.isPersian) "لینک تمیز کپی شد" else "Clean link copied", Toast.LENGTH_SHORT).show()
                                     }
                                 )
                                 DropdownMenuItem(
                                     text = { Text(if (prefs.isPersian) "تصویر در تصویر (PiP)" else "Picture-in-Picture") },
                                     leadingIcon = { Icon(Icons.Default.PictureInPictureAlt, null) },
                                     onClick = { showMenu = false; onEnterPip() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (prefs.isPersian) "کپی لینک" else "Copy link") },
-                                    leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
-                                    onClick = {
-                                        showMenu = false
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("url", currentTab?.url))
-                                        Toast.makeText(context, if (prefs.isPersian) "لینک کپی شد" else "Link copied", Toast.LENGTH_SHORT).show()
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (prefs.isPersian) "اشتراک‌گذاری لینک" else "Share link") },
-                                    leadingIcon = { Icon(Icons.Default.Share, null) },
-                                    onClick = {
-                                        showMenu = false
-                                        val send = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, currentTab?.url)
-                                        }
-                                        context.startActivity(Intent.createChooser(send, "Share"))
-                                    }
                                 )
                             }
                             HorizontalDivider()
@@ -784,24 +851,6 @@ private fun AliBrowserApp(
                                 },
                                 leadingIcon = { Icon(Icons.Default.DesktopWindows, null) },
                                 onClick = { showMenu = false; currentTab?.id?.let { tabManager.toggleDesktopMode(it) } }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (tabManager.splitScreenEnabled.value) (if (prefs.isPersian) "خروج از Split Screen" else "Exit Split Screen")
-                                        else "Split Screen"
-                                    )
-                                },
-                                leadingIcon = { Icon(Icons.Default.VerticalSplit, null) },
-                                onClick = { showMenu = false; tabManager.toggleSplitScreen() }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(if (prefs.isPersian) "زوم متن: ${prefs.textZoomPercent}%" else "Text zoom: ${prefs.textZoomPercent}%") },
-                                leadingIcon = { Icon(Icons.Default.FormatSize, null) },
-                                onClick = {
-                                    val next = if (prefs.textZoomPercent >= 160) 70 else prefs.textZoomPercent + 15
-                                    updatePrefs(prefs.copy(textZoomPercent = next.coerceIn(70, 160)))
-                                }
                             )
                             DropdownMenuItem(
                                 text = { Text(if (prefs.isPersian) "تنظیمات" else "Settings") },
@@ -838,12 +887,12 @@ private fun AliBrowserApp(
         CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                    if (!prefs.bottomAddressBar) {
+                    if (!isFullScreen && !prefs.bottomAddressBar) {
                         browserToolbar()
                     }
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (tabManager.splitScreenEnabled.value && tabManager.secondaryTab != null) {
+                        if (tabManager.splitScreenEnabled.value && tabManager.secondaryTab != null && !isFullScreen) {
                             Column(modifier = Modifier.fillMaxSize()) {
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                     currentTab?.let { tab ->
@@ -853,12 +902,18 @@ private fun AliBrowserApp(
                                             tabManager = tabManager,
                                             downloadEngine = downloadEngine,
                                             permStore = permStore,
+                                            uaStore = uaStore,
                                             prefs = prefs,
                                             shortcuts = shortcuts,
                                             weather = weather,
                                             onNavigate = { url -> navigateInTab(tab.id, url) },
                                             onAddShortcut = { showAddShortcutDialog = true },
-                                            onGeckoViewReady = { activeGeckoView = it }
+                                            onGeckoViewReady = { activeGeckoView = it },
+                                            onContextMenu = { contextMenuPayload = it },
+                                            onFullScreen = { fs ->
+                                                isFullScreen = fs
+                                                onFullScreenChanged(fs)
+                                            }
                                         )
                                     }
                                 }
@@ -871,12 +926,18 @@ private fun AliBrowserApp(
                                             tabManager = tabManager,
                                             downloadEngine = downloadEngine,
                                             permStore = permStore,
+                                            uaStore = uaStore,
                                             prefs = prefs,
                                             shortcuts = shortcuts,
                                             weather = weather,
                                             onNavigate = { url -> navigateInTab(sec.id, url) },
                                             onAddShortcut = { showAddShortcutDialog = true },
-                                            onGeckoViewReady = {}
+                                            onGeckoViewReady = {},
+                                            onContextMenu = { contextMenuPayload = it },
+                                            onFullScreen = { fs ->
+                                                isFullScreen = fs
+                                                onFullScreenChanged(fs)
+                                            }
                                         )
                                     }
                                 }
@@ -889,20 +950,45 @@ private fun AliBrowserApp(
                                     tabManager = tabManager,
                                     downloadEngine = downloadEngine,
                                     permStore = permStore,
+                                    uaStore = uaStore,
                                     prefs = prefs,
                                     shortcuts = shortcuts,
                                     weather = weather,
                                     onNavigate = { url -> navigateInTab(tab.id, url) },
                                     onAddShortcut = { showAddShortcutDialog = true },
-                                    onGeckoViewReady = { activeGeckoView = it }
+                                    onGeckoViewReady = { activeGeckoView = it },
+                                    onContextMenu = { contextMenuPayload = it },
+                                    onFullScreen = { fs ->
+                                        isFullScreen = fs
+                                        onFullScreenChanged(fs)
+                                    }
                                 )
                             }
                         }
                     }
 
-                    if (prefs.bottomAddressBar) {
+                    if (!isFullScreen && prefs.bottomAddressBar) {
                         browserToolbar()
                     }
+                }
+
+                contextMenuPayload?.let { payload ->
+                    BrowserContextMenuDialog(
+                        payload = payload,
+                        isPersian = prefs.isPersian,
+                        onOpenNewTab = { url -> tabManager.createTab(url = url, isIncognito = false, makeActive = true) },
+                        onOpenIncognito = { url -> tabManager.createTab(url = url, isIncognito = true, makeActive = true) },
+                        onDownloadMedia = { url ->
+                            if (downloadEngine.enqueue(url)) {
+                                Toast.makeText(
+                                    context,
+                                    if (prefs.isPersian) "دانلود به صف اضافه شد" else "Download queued",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onDismiss = { contextMenuPayload = null }
+                    )
                 }
 
                 if (showOmnibox) {
@@ -915,7 +1001,7 @@ private fun AliBrowserApp(
                                         value = omniboxInput,
                                         onValueChange = { omniboxInput = it },
                                         modifier = Modifier.weight(1f),
-                                        placeholder = { Text(if (prefs.isPersian) "جستجو یا آدرس..." else "Search or URL...") },
+                                        placeholder = { Text(if (prefs.isPersian) "جستجو، آدرس یا !yt..." else "Search, URL or !yt...") },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                                         keyboardActions = KeyboardActions(onGo = {
@@ -942,6 +1028,20 @@ private fun AliBrowserApp(
                                         onClick = { updatePrefs(prefs.copy(searchEngineId = engine.id)) },
                                         label = { Text(engine.name) }
                                     )
+                                }
+                            }
+
+                            if (omniboxInput.startsWith("!")) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CustomSearchEngines.defaultBangs.forEach { b ->
+                                        AssistChip(
+                                            onClick = { omniboxInput = "${b.prefix} " },
+                                            label = { Text("${b.prefix} (${b.name})", fontSize = 11.sp) }
+                                        )
+                                    }
                                 }
                             }
 
@@ -994,6 +1094,12 @@ private fun AliBrowserApp(
                 }
 
                 when (activeOverlay) {
+                    ActiveOverlay.TOOLS_HUB -> ToolsHubOverlay(
+                        isPersian = prefs.isPersian,
+                        onSelect = { activeOverlay = it },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
                     ActiveOverlay.TABS -> AdvancedTabManagerOverlay(
                         tabManager = tabManager,
                         isPersian = prefs.isPersian,
@@ -1092,6 +1198,222 @@ private fun AliBrowserApp(
                         onClose = { activeOverlay = ActiveOverlay.NONE }
                     )
 
+                    // v1.2.0 Overlays
+                    ActiveOverlay.OFFLINE_PAGES -> OfflinePagesOverlay(
+                        store = offlineStore,
+                        isPersian = prefs.isPersian,
+                        onOpenOfflineUrl = { fileUrl, title ->
+                            tabManager.createTab(url = fileUrl, title = title, makeActive = true)
+                        },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.READING_LIST -> ReadingListOverlay(
+                        store = readingListStore,
+                        currentTitle = currentTab?.title.orEmpty(),
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onOpenUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.WEB_CLIPS -> WebClipsOverlay(
+                        store = webClipsStore,
+                        currentTitle = currentTab?.title.orEmpty(),
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onOpenUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.DEVTOOLS_MINI -> DevToolsMiniOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onOpenUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.SITE_DATA -> SiteDataInspectorOverlay(
+                        db = db,
+                        permStore = permStore,
+                        offlineStore = offlineStore,
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.USERSCRIPTS -> UserscriptsOverlay(
+                        store = userscriptsStore,
+                        isPersian = prefs.isPersian,
+                        onRunScript = { js -> currentTab?.session?.loadUri(js) },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.RSS_READER -> RssFeedReaderOverlay(
+                        store = rssFeedStore,
+                        isPersian = prefs.isPersian,
+                        onOpenUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.LINK_SANITIZER -> LinkSanitizerOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onOpenCleaned = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.WORKSPACES -> WorkspacesOverlay(
+                        store = workspacesStore,
+                        tabManager = tabManager,
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.COLLECTIONS -> CollectionsOverlay(
+                        store = collectionsStore,
+                        tabManager = tabManager,
+                        currentTitle = currentTab?.title.orEmpty(),
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onOpenUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.UA_SWITCHER -> UserAgentSwitcherOverlay(
+                        store = uaStore,
+                        activeSession = currentTab?.session,
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.BROWSING_STATS -> BrowsingStatsOverlay(
+                        db = db,
+                        tabManager = tabManager,
+                        downloadEngine = downloadEngine,
+                        offlineStore = offlineStore,
+                        isPersian = prefs.isPersian,
+                        onOpenUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.FOCUS_TIMER -> FocusTimerOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.PASSWORD_GEN -> PasswordGeneratorOverlay(
+                        vault = passwordVault,
+                        currentHost = permStore.extractHost(currentTab?.url),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.FULL_BACKUP -> FullBackupOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.DEV_TOOLBOX -> DevToolboxOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.SCRATCHPAD -> ScratchpadOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.CLIPBOARD_HISTORY -> ClipboardHistoryOverlay(
+                        store = clipboardHistoryStore,
+                        isPersian = prefs.isPersian,
+                        onOpenIfUrl = { url -> currentTab?.id?.let { navigateInTab(it, url) } },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.NETWORK_DIAG -> NetworkDiagnosticsOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.COOKIE_INSPECTOR -> CookieInspectorOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.UNIT_CONVERTER -> UnitConverterOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.REGEX_TESTER -> RegexTesterOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.TURBO_DOWNLOADER -> MultiThreadDownloaderOverlay(
+                        isPersian = prefs.isPersian,
+                        initialUrl = currentTab?.url?.takeIf { it.startsWith("http", true) }.orEmpty(),
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.ADBLOCK_FILTERS -> AdblockFilterOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.HTTP_LAB -> HttpRequestLabOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.MEDIA_EXTRACTOR -> MediaExtractorOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        downloadEngine = downloadEngine,
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.SECURITY_AUDIT -> SecurityAuditOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.WEBSOCKET_LAB -> WebSocketClientOverlay(
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.DNS_LOOKUP -> DnsLookupOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.PAGE_ARCHIVE -> PageArchiveOverlay(
+                        currentTitle = currentTab?.title.orEmpty(),
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onOpenArchive = { fileUrl, title ->
+                            tabManager.createTab(url = fileUrl, title = title, makeActive = true)
+                        },
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.DOM_VIEWER -> HtmlDomViewerOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
+                    ActiveOverlay.PERF_BENCHMARK -> PerformanceBenchmarkOverlay(
+                        currentUrl = currentTab?.url.orEmpty(),
+                        isPersian = prefs.isPersian,
+                        onClose = { activeOverlay = ActiveOverlay.NONE }
+                    )
+
                     ActiveOverlay.SETTINGS -> {
                         var proxyInput by remember(prefs.proxyAddress) { mutableStateOf(prefs.proxyAddress) }
                         var dohInput by remember(prefs.dohUrl) { mutableStateOf(prefs.dohUrl) }
@@ -1104,7 +1426,7 @@ private fun AliBrowserApp(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(if (prefs.isPersian) "تنظیمات Ali Browser (v1.0.0)" else "Ali Browser Settings (v1.0.0)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                        Text(if (prefs.isPersian) "تنظیمات Ali Browser (v1.2.0)" else "Ali Browser Settings (v1.2.0)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                                         IconButton(onClick = { activeOverlay = ActiveOverlay.NONE }) { Icon(Icons.Default.Close, null) }
                                     }
                                 }
@@ -1158,6 +1480,29 @@ private fun AliBrowserApp(
                                     }
                                 }
 
+                                item {
+                                    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(if (prefs.isPersian) "قفل امنیتی رمزها (PIN)" else "PIN Lock for Passwords", fontWeight = FontWeight.Bold)
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                TextButton(onClick = { showPinSetupDialog = true }) {
+                                                    Text(if (pinManager.isPinSet()) (if (prefs.isPersian) "تغییر" else "Change") else (if (prefs.isPersian) "تنظیم" else "Set PIN"))
+                                                }
+                                                if (pinManager.isPinSet()) {
+                                                    TextButton(onClick = {
+                                                        pinManager.clearPin()
+                                                        Toast.makeText(context, if (prefs.isPersian) "قفل PIN حذف شد" else "PIN removed", Toast.LENGTH_SHORT).show()
+                                                    }) { Text(if (prefs.isPersian) "حذف" else "Remove", color = Color(0xFFFF5252)) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 item { SwitchRow(if (prefs.isPersian) "نوار آدرس در پایین صفحه (کار با یک دست)" else "Bottom Address Bar (One-hand)", prefs.bottomAddressBar) { updatePrefs(prefs.copy(bottomAddressBar = it)) } }
                                 item { SwitchRow(if (prefs.isPersian) "زبان فارسی (RTL)" else "Persian Language (RTL)", prefs.isPersian) { updatePrefs(prefs.copy(isPersian = it)) } }
                                 item { SwitchRow(if (prefs.isPersian) "نمایش نوار دسترسی سریع بوکمارک" else "Show Quick Bookmark Bar", prefs.showQuickBookmarkBar) { updatePrefs(prefs.copy(showQuickBookmarkBar = it)) } }
@@ -1199,28 +1544,6 @@ private fun AliBrowserApp(
                                 item {
                                     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(if (prefs.isPersian) "خواباندن خودکار تب‌های غیرفعال" else "Auto-sleep Inactive Tabs", fontWeight = FontWeight.Bold)
-                                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                listOf(0, 5, 15, 30, 60).forEach { min ->
-                                                    FilterChip(
-                                                        selected = prefs.autoSleepMinutes == min,
-                                                        onClick = { updatePrefs(prefs.copy(autoSleepMinutes = min)) },
-                                                        label = {
-                                                            Text(
-                                                                if (min == 0) (if (prefs.isPersian) "خاموش" else "Off")
-                                                                else if (prefs.isPersian) "$min دقیقه" else "${min}m"
-                                                            )
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                item {
-                                    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Text(if (prefs.isPersian) "پوشه ذخیره‌سازی دانلودها (SAF)" else "Download Folder (SAF)", fontWeight = FontWeight.Bold)
                                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                                 Text(
@@ -1245,46 +1568,6 @@ private fun AliBrowserApp(
                                 }
 
                                 item {
-                                    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(if (prefs.isPersian) "پاک‌سازی کش و کوکی‌ها" else "Clear Cache & Cookies", fontWeight = FontWeight.Bold)
-                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        GeckoEngine.clearBrowserData(context, clearCache = true, clearCookies = false) { ok ->
-                                                            Toast.makeText(
-                                                                context,
-                                                                if (ok) (if (prefs.isPersian) "کش پاک شد" else "Cache cleared")
-                                                                else (if (prefs.isPersian) "خطا در پاک‌سازی کش" else "Failed to clear cache"),
-                                                                Toast.LENGTH_SHORT
-                                                            ).show()
-                                                        }
-                                                    },
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    Text(if (prefs.isPersian) "پاک کردن کش" else "Clear Cache")
-                                                }
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        GeckoEngine.clearBrowserData(context, clearCache = false, clearCookies = true) { ok ->
-                                                            Toast.makeText(
-                                                                context,
-                                                                if (ok) (if (prefs.isPersian) "کوکی‌ها پاک شدند" else "Cookies cleared")
-                                                                else (if (prefs.isPersian) "خطا در پاک‌سازی کوکی" else "Failed to clear cookies"),
-                                                                Toast.LENGTH_SHORT
-                                                            ).show()
-                                                        }
-                                                    },
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    Text(if (prefs.isPersian) "پاک کردن کوکی" else "Clear Cookies")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                item {
                                     Text(if (prefs.isPersian) "پس‌زمینه صفحه شروع:" else "Start Page Theme:", fontWeight = FontWeight.Bold)
                                     Spacer(Modifier.height(6.dp))
                                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1302,6 +1585,32 @@ private fun AliBrowserApp(
                     }
 
                     ActiveOverlay.NONE -> Unit
+                }
+
+                if (showPinUnlockForPasswords) {
+                    PinLockGateDialog(
+                        pinManager = pinManager,
+                        isPersian = prefs.isPersian,
+                        isSetupMode = false,
+                        onSuccess = {
+                            showPinUnlockForPasswords = false
+                            activeOverlay = ActiveOverlay.PASSWORDS
+                        },
+                        onCancel = { showPinUnlockForPasswords = false }
+                    )
+                }
+
+                if (showPinSetupDialog) {
+                    PinLockGateDialog(
+                        pinManager = pinManager,
+                        isPersian = prefs.isPersian,
+                        isSetupMode = true,
+                        onSuccess = {
+                            showPinSetupDialog = false
+                            Toast.makeText(context, if (prefs.isPersian) "رمز امنیتی ذخیره شد" else "Security PIN saved", Toast.LENGTH_SHORT).show()
+                        },
+                        onCancel = { showPinSetupDialog = false }
+                    )
                 }
 
                 if (showFireConfirm) {
@@ -1400,6 +1709,139 @@ private fun AliBrowserApp(
     }
 }
 
+private data class HubToolItem(
+    val titleFa: String,
+    val titleEn: String,
+    val icon: ImageVector,
+    val target: ActiveOverlay
+)
+
+@Composable
+private fun ToolsHubOverlay(
+    isPersian: Boolean,
+    onSelect: (ActiveOverlay) -> Unit,
+    onClose: () -> Unit
+) {
+    val sections = remember {
+        listOf(
+            (if (isPersian) "مطالعه، یادداشت و سازمان‌دهی" else "Reading & Organization") to listOf(
+                HubToolItem("صفحات آفلاین", "Offline Pages", Icons.Default.OfflinePin, ActiveOverlay.OFFLINE_PAGES),
+                HubToolItem("آرشیو وب", "Web Archives", Icons.Default.Archive, ActiveOverlay.PAGE_ARCHIVE),
+                HubToolItem("لیست مطالعه", "Reading List", Icons.Default.Bookmarks, ActiveOverlay.READING_LIST),
+                HubToolItem("یادداشت‌های وب", "Web Notes", Icons.Default.NoteAlt, ActiveOverlay.WEB_CLIPS),
+                HubToolItem("فضاهای کاری", "Workspaces", Icons.Default.Workspaces, ActiveOverlay.WORKSPACES),
+                HubToolItem("مجموعه‌ها", "Collections", Icons.Default.CollectionsBookmark, ActiveOverlay.COLLECTIONS),
+                HubToolItem("فیدخوان RSS", "RSS Reader", Icons.Default.RssFeed, ActiveOverlay.RSS_READER),
+                HubToolItem("چرک‌نویس / TODO", "Scratchpad", Icons.Default.EditNote, ActiveOverlay.SCRATCHPAD),
+                HubToolItem("تاریخچه کلیپ‌بورد", "Clipboard", Icons.Default.ContentPaste, ActiveOverlay.CLIPBOARD_HISTORY),
+                HubToolItem("تایمر تمرکز", "Focus Timer", Icons.Default.Timer, ActiveOverlay.FOCUS_TIMER)
+            ),
+            (if (isPersian) "امنیت، حریم خصوصی و بکاپ" else "Security, Privacy & Backup") to listOf(
+                HubToolItem("ممیزی TLS", "TLS Audit", Icons.Default.VerifiedUser, ActiveOverlay.SECURITY_AUDIT),
+                HubToolItem("موتور AdBlock", "AdBlock Engine", Icons.Default.GppGood, ActiveOverlay.ADBLOCK_FILTERS),
+                HubToolItem("مدیریت داده‌ها", "Site Data", Icons.Default.Storage, ActiveOverlay.SITE_DATA),
+                HubToolItem("مجوزهای سایت", "Permissions", Icons.Default.Shield, ActiveOverlay.PRIVACY),
+                HubToolItem("تولید رمز قوی", "Pass Generator", Icons.Default.Password, ActiveOverlay.PASSWORD_GEN),
+                HubToolItem("پاک‌سازی لینک", "Link Sanitizer", Icons.Default.CleaningServices, ActiveOverlay.LINK_SANITIZER),
+                HubToolItem("بازرس کوکی‌ها", "Cookies", Icons.Default.Cookie, ActiveOverlay.COOKIE_INSPECTOR),
+                HubToolItem("بکاپ کامل JSON", "Full Backup", Icons.Default.Backup, ActiveOverlay.FULL_BACKUP),
+                HubToolItem("همگام‌سازی E2EE", "E2EE Sync", Icons.Default.Sync, ActiveOverlay.SYNC)
+            ),
+            (if (isPersian) "دانلود، رسانه و آمار" else "Downloads, Media & Insights") to listOf(
+                HubToolItem("دانلودر توربو", "Turbo DL", Icons.Default.Speed, ActiveOverlay.TURBO_DOWNLOADER),
+                HubToolItem("استخراج ویدیو", "Media Sniffer", Icons.Default.VideoLibrary, ActiveOverlay.MEDIA_EXTRACTOR),
+                HubToolItem("آمار وب‌گردی", "Browsing Stats", Icons.Default.BarChart, ActiveOverlay.BROWSING_STATS),
+                HubToolItem("User-Agent", "User-Agent", Icons.Default.Devices, ActiveOverlay.UA_SWITCHER),
+                HubToolItem("اسکریپت کاربری", "Userscripts", Icons.Default.Javascript, ActiveOverlay.USERSCRIPTS),
+                HubToolItem("مبدل واحدها", "Unit Converter", Icons.Default.SwapHoriz, ActiveOverlay.UNIT_CONVERTER)
+            ),
+            (if (isPersian) "ابزارهای توسعه‌دهنده و شبکه" else "Developer & Network Lab") to listOf(
+                HubToolItem("Mini DevTools", "Mini DevTools", Icons.Default.DeveloperMode, ActiveOverlay.DEVTOOLS_MINI),
+                HubToolItem("درخت DOM", "DOM Explorer", Icons.Default.AccountTree, ActiveOverlay.DOM_VIEWER),
+                HubToolItem("آزمایشگاه HTTP", "HTTP Lab", Icons.Default.Api, ActiveOverlay.HTTP_LAB),
+                HubToolItem("کلاینت WebSocket", "WebSocket", Icons.Default.Hub, ActiveOverlay.WEBSOCKET_LAB),
+                HubToolItem("مفسر DNS", "DNS Lookup", Icons.Default.Dns, ActiveOverlay.DNS_LOOKUP),
+                HubToolItem("تست شبکه و IP", "Network Probe", Icons.Default.NetworkCheck, ActiveOverlay.NETWORK_DIAG),
+                HubToolItem("بنچمارک عملکرد", "Perf Profiler", Icons.Default.Analytics, ActiveOverlay.PERF_BENCHMARK),
+                HubToolItem("جعبه ابزار کد", "Dev Toolbox", Icons.Default.Build, ActiveOverlay.DEV_TOOLBOX),
+                HubToolItem("تست Regex", "Regex Tester", Icons.Default.Code, ActiveOverlay.REGEX_TESTER)
+            )
+        )
+    }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Apps, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = if (isPersian) "مرکز ابزارهای Ali Browser" else "Ali Browser Tools Hub",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    IconButton(onClick = onClose) { Icon(Icons.Default.Close, contentDescription = "Close") }
+                }
+            }
+
+            sections.forEach { (sectionTitle, tools) ->
+                item {
+                    Text(
+                        text = sectionTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                item {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        userScrollEnabled = false
+                    ) {
+                        items(tools) { tool ->
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(tool.target) },
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp, horizontal = 6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(tool.icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+                                    Text(
+                                        text = if (isPersian) tool.titleFa else tool.titleEn,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SwitchRow(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
@@ -1419,12 +1861,15 @@ private fun TabWebOrStartContent(
     tabManager: TabManager,
     downloadEngine: DownloadEngine,
     permStore: SitePermissionsStore,
+    uaStore: UserAgentStore,
     prefs: BrowserPrefs,
     shortcuts: List<ShortcutItem>,
     weather: WeatherState,
     onNavigate: (String) -> Unit,
     onAddShortcut: () -> Unit,
-    onGeckoViewReady: (GeckoView) -> Unit
+    onGeckoViewReady: (GeckoView) -> Unit,
+    onContextMenu: (ContextMenuPayload) -> Unit,
+    onFullScreen: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
 
@@ -1533,6 +1978,7 @@ private fun TabWebOrStartContent(
                         ).also { s ->
                             s.settings.useTrackingProtection =
                                 permStore.isAdTrackerBlockEnabled() && !permStore.isHostWhitelisted(tab.url)
+                            uaStore.getActiveUserAgent()?.let { s.settings.userAgentOverride = it }
 
                             s.mediaSessionDelegate = object : MediaSession.Delegate {
                                 override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
@@ -1599,7 +2045,7 @@ private fun TabWebOrStartContent(
                                         tabManager.updateTab(tab.id) { it.copy(url = url) }
                                         session.settings.useTrackingProtection =
                                             permStore.isAdTrackerBlockEnabled() && !permStore.isHostWhitelisted(url)
-                                        if (!tab.isIncognito && !url.startsWith("view-source:")) {
+                                        if (!tab.isIncognito && !url.startsWith("view-source:") && !url.startsWith("file://")) {
                                             db.recordHistory(tabManager.tabs.firstOrNull { it.id == tab.id }?.title.orEmpty(), url)
                                         }
                                         tabManager.persistSession()
@@ -1620,10 +2066,34 @@ private fun TabWebOrStartContent(
                                     if (!title.isNullOrBlank()) {
                                         tabManager.updateTab(tab.id) { it.copy(title = title) }
                                         val curUrl = tabManager.tabs.firstOrNull { it.id == tab.id }?.url.orEmpty()
-                                        if (!tab.isIncognito && curUrl.isNotBlank() && !curUrl.startsWith("view-source:")) {
+                                        if (!tab.isIncognito && curUrl.isNotBlank() && !curUrl.startsWith("view-source:") && !curUrl.startsWith("file://")) {
                                             db.recordHistory(title, curUrl)
                                         }
                                         tabManager.persistSession()
+                                    }
+                                }
+
+                                override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                                    onFullScreen(fullScreen)
+                                }
+
+                                override fun onContextMenu(
+                                    session: GeckoSession,
+                                    screenX: Int,
+                                    screenY: Int,
+                                    element: GeckoSession.ContentDelegate.ContextElement
+                                ) {
+                                    val link = element.linkUri
+                                    val media = element.srcUri
+                                    if (!link.isNullOrBlank() || !media.isNullOrBlank()) {
+                                        onContextMenu(
+                                            ContextMenuPayload(
+                                                linkUrl = link,
+                                                mediaUrl = media,
+                                                title = element.title ?: element.altText,
+                                                isImage = element.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE
+                                            )
+                                        )
                                     }
                                 }
 
