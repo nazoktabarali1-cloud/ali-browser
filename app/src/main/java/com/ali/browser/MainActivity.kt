@@ -14,6 +14,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -25,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -38,10 +41,16 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import java.net.HttpURLConnection
+import java.net.URL
 
 private val AmoledBlack = Color(0xFF000000)
 private val GlassSurface = Color(0xFF0E131D)
@@ -108,6 +117,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private suspend fun fetchGoogleSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
+    runCatching {
+        val url = URL("https://suggestqueries.google.com/complete/search?client=firefox&hl=fa&q=${Uri.encode(query)}")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        try {
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val arr = JSONArray(text).optJSONArray(1) ?: return@runCatching emptyList()
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }.take(6)
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrDefault(emptyList())
+}
+
 @Composable
 private fun AliBrowserRootScreen(
     activity: ComponentActivity,
@@ -129,6 +156,9 @@ private fun AliBrowserRootScreen(
     var currentUrl by remember(activeTabId) { mutableStateOf(activeTab?.url.orEmpty()) }
     var currentTitle by remember(activeTabId) { mutableStateOf(activeTab?.title.orEmpty()) }
     var omniboxText by remember(activeTabId, currentUrl) { mutableStateOf(currentUrl) }
+    var isOmniboxFocused by remember { mutableStateOf(false) }
+    var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0) }
@@ -145,6 +175,23 @@ private fun AliBrowserRootScreen(
 
     val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
 
+    // Fetch live search suggestions when typing in omnibox
+    LaunchedEffect(omniboxText, isOmniboxFocused) {
+        val q = omniboxText.trim()
+        if (!isOmniboxFocused || q.isEmpty() || q.startsWith("http://", true) || q.startsWith("https://", true)) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(220)
+        val localMatches = runCatching {
+            val bm = db.searchBookmarks(q).map { it.title.ifBlank { it.url } }
+            val hi = db.searchHistory(q).map { it.title.ifBlank { it.url } }
+            (bm + hi).distinct().take(3)
+        }.getOrDefault(emptyList())
+        val remote = fetchGoogleSuggestions(q)
+        suggestions = (localMatches + remote).distinct().take(7)
+    }
+
     fun resolveInputUrl(raw: String): String {
         val text = raw.trim()
         if (text.isBlank()) return ""
@@ -159,20 +206,33 @@ private fun AliBrowserRootScreen(
         }
     }
 
+    fun ensureSessionOpen(session: GeckoSession?) {
+        if (session == null) return
+        if (!session.isOpen) {
+            runCatching { session.open(geckoRuntime) }
+        }
+        runCatching { session.setActive(true) }
+    }
+
     fun navigateTo(raw: String) {
         val target = resolveInputUrl(raw)
         if (target.isBlank()) return
         focusManager.clearFocus()
+        isOmniboxFocused = false
+        suggestions = emptyList()
         val tab = activeTab ?: return
+        val session = tab.session ?: return
+        ensureSessionOpen(session)
         currentUrl = target
         omniboxText = target
-        tab.session?.loadUri(target)
+        session.loadUri(target)
     }
 
     // Attach GeckoSession listeners to the active tab
     DisposableEffect(activeSession) {
         val session = activeSession
         if (session != null) {
+            ensureSessionOpen(session)
             session.progressDelegate = object : GeckoSession.ProgressDelegate {
                 override fun onPageStart(s: GeckoSession, url: String) {
                     currentUrl = url
@@ -208,13 +268,18 @@ private fun AliBrowserRootScreen(
         onDispose { }
     }
 
-    BackHandler(enabled = hubState.activeRoute != AliV13Route.NONE || showFindBar || canGoBack) {
+    BackHandler(enabled = hubState.activeRoute != AliV13Route.NONE || showFindBar || isOmniboxFocused || canGoBack) {
         when {
             hubState.activeRoute != AliV13Route.NONE -> hubState.close()
             showFindBar -> {
                 showFindBar = false
                 findQuery = ""
                 activeSession?.finder?.clear()
+            }
+            isOmniboxFocused -> {
+                focusManager.clearFocus()
+                isOmniboxFocused = false
+                suggestions = emptyList()
             }
             canGoBack -> activeSession?.goBack()
         }
@@ -243,6 +308,8 @@ private fun AliBrowserRootScreen(
                             onClick = {
                                 currentUrl = ""
                                 omniboxText = ""
+                                suggestions = emptyList()
+                                focusManager.clearFocus()
                             },
                             modifier = Modifier.size(34.dp)
                         ) {
@@ -275,7 +342,9 @@ private fun AliBrowserRootScreen(
                                     cursorBrush = SolidColor(AliCyan),
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                                     keyboardActions = KeyboardActions(onGo = { navigateTo(omniboxText) }),
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .onFocusChanged { isOmniboxFocused = it.isFocused },
                                     decorationBox = { inner ->
                                         if (omniboxText.isEmpty()) {
                                             Text(
@@ -290,8 +359,17 @@ private fun AliBrowserRootScreen(
                                     }
                                 )
                             }
-                            VoiceSearchIconButton(isPersian = isPersian) { spoken ->
-                                navigateTo(spoken)
+                            if (isOmniboxFocused && omniboxText.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { omniboxText = ""; suggestions = emptyList() },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color(0xFF9AA4B2), modifier = Modifier.size(16.dp))
+                                }
+                            } else {
+                                VoiceSearchIconButton(isPersian = isPersian) { spoken ->
+                                    navigateTo(spoken)
+                                }
                             }
                         }
 
@@ -330,6 +408,45 @@ private fun AliBrowserRootScreen(
                             color = AliCyan,
                             trackColor = Color.Transparent
                         )
+                    }
+                }
+            }
+
+            // Live Search Suggestions Dropdown
+            if (isOmniboxFocused && suggestions.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color(0xFF0E1420),
+                    tonalElevation = 8.dp
+                ) {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
+                        items(suggestions) { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { navigateTo(item) }
+                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.Search, contentDescription = null, tint = AliCyan, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = item,
+                                    color = Color(0xFFF2F4F8),
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { omniboxText = item },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(Icons.Default.NorthWest, contentDescription = "Fill", tint = Color(0xFF9AA4B2), modifier = Modifier.size(15.dp))
+                                }
+                            }
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                        }
                     }
                 }
             }
@@ -397,29 +514,31 @@ private fun AliBrowserRootScreen(
                 )
             }
 
-            // Main Web Content / Start Page
+            // Main Web Content / Start Page (keep GeckoView attached when activeSession != null)
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (currentUrl.isBlank()) {
-                    StartPageView(
-                        isPersian = isPersian,
-                        onOpenUrl = { navigateTo(it) },
-                        onOpenHub = { hubState.open(AliV13Route.TOOLS_HUB) }
-                    )
-                } else if (activeSession != null) {
+                if (activeSession != null) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             GeckoView(ctx).apply {
-                                if (!activeSession.isOpen) activeSession.open(geckoRuntime)
+                                ensureSessionOpen(activeSession)
                                 setSession(activeSession)
                             }
                         },
                         update = { view ->
                             if (view.session != activeSession) {
-                                if (!activeSession.isOpen) activeSession.open(geckoRuntime)
+                                ensureSessionOpen(activeSession)
                                 view.setSession(activeSession)
                             }
                         }
+                    )
+                }
+
+                if (currentUrl.isBlank()) {
+                    StartPageView(
+                        isPersian = isPersian,
+                        onOpenUrl = { navigateTo(it) },
+                        onOpenHub = { hubState.open(AliV13Route.TOOLS_HUB) }
                     )
                 }
             }
@@ -447,6 +566,7 @@ private fun AliBrowserRootScreen(
                 currentUrl = t?.url.orEmpty()
                 omniboxText = currentUrl
                 currentTitle = t?.title.orEmpty()
+                ensureSessionOpen(t?.session)
             },
             onCloseTab = { tabManager.closeTab(it) },
             onNewTab = { incognito -> tabManager.createTab(url = "", isIncognito = incognito) },
