@@ -65,9 +65,9 @@ class MainActivity : ComponentActivity() {
         )
 
         db = BrowserDb(this)
-        tabManager = TabManager(geckoRuntime)
+        tabManager = TabManager(this, db)
         passwordVault = PasswordVault(this)
-        downloadEngine = DownloadEngine(this)
+        downloadEngine = DownloadEngine(this, db)
 
         val initialUrl = intent?.dataString?.takeIf { it.startsWith("http", true) }
         if (tabManager.tabs.isEmpty()) {
@@ -164,10 +164,9 @@ private fun AliBrowserRootScreen(
         if (target.isBlank()) return
         focusManager.clearFocus()
         val tab = activeTab ?: return
-        tab.url = target
         currentUrl = target
         omniboxText = target
-        tab.session.loadUri(target)
+        tab.session?.loadUri(target)
     }
 
     // Attach GeckoSession listeners to the active tab
@@ -178,15 +177,11 @@ private fun AliBrowserRootScreen(
                 override fun onPageStart(s: GeckoSession, url: String) {
                     currentUrl = url
                     omniboxText = url
-                    activeTab?.url = url
                     progress = 10
                 }
 
                 override fun onPageStop(s: GeckoSession, success: Boolean) {
                     progress = 0
-                    if (success && currentUrl.startsWith("http", true)) {
-                        runCatching { db.addHistory(currentTitle.ifBlank { currentUrl }, currentUrl) }
-                    }
                 }
 
                 override fun onProgressChange(s: GeckoSession, p: Int) {
@@ -196,9 +191,7 @@ private fun AliBrowserRootScreen(
 
             session.contentDelegate = object : GeckoSession.ContentDelegate {
                 override fun onTitleChange(s: GeckoSession, title: String?) {
-                    val t = title.orEmpty()
-                    currentTitle = t
-                    activeTab?.title = t
+                    currentTitle = title.orEmpty()
                 }
             }
 
@@ -248,7 +241,6 @@ private fun AliBrowserRootScreen(
                     ) {
                         IconButton(
                             onClick = {
-                                activeTab?.url = ""
                                 currentUrl = ""
                                 omniboxText = ""
                             },
