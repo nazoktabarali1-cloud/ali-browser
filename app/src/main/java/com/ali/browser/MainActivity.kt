@@ -6,11 +6,14 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.util.Rational
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -27,14 +30,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -53,10 +56,7 @@ import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebRequestError
 import java.net.HttpURLConnection
 import java.net.URL
-
-private val AmoledBlack = Color(0xFF000000)
-private val GlassSurface = Color(0xFF0E131D)
-private val AliCyan = Color(0xFF00E5FF)
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var geckoRuntime: GeckoRuntime
@@ -90,14 +90,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             val isPersian = true
             val colorScheme = darkColorScheme(
-                primary = AliCyan,
+                primary = AliProTheme.Cyan,
                 onPrimary = Color.Black,
-                background = AmoledBlack,
-                surface = GlassSurface,
-                surfaceContainerHigh = Color(0xFF141B29),
-                onBackground = Color(0xFFF2F4F8),
-                onSurface = Color(0xFFF2F4F8),
-                onSurfaceVariant = Color(0xFF9AA4B2)
+                background = AliProTheme.Black,
+                surface = AliProTheme.GlassBase,
+                surfaceContainerHigh = AliProTheme.GlassElevated,
+                onBackground = AliProTheme.TextPrimary,
+                onSurface = AliProTheme.TextPrimary,
+                onSurfaceVariant = AliProTheme.TextSecondary
             )
 
             CompositionLocalProvider(
@@ -149,10 +149,12 @@ private fun AliBrowserRootScreen(
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val omniboxFocusRequester = remember { FocusRequester() }
     val hubState = remember { AliV13HubState(context) }
 
     val activeTabId = tabManager.activeTabId.value
     val activeTab = tabManager.tabs.find { it.id == activeTabId } ?: tabManager.tabs.firstOrNull()
+    val isIncognito = activeTab?.isIncognito == true
 
     // Fallback session ensures GeckoView always has a valid GeckoSession even if TabManager didn't attach one
     val fallbackSession = remember(activeTabId) { GeckoSession() }
@@ -161,7 +163,7 @@ private fun AliBrowserRootScreen(
     var currentUrl by remember(activeTabId) { mutableStateOf(activeTab?.url.orEmpty()) }
     var currentTitle by remember(activeTabId) { mutableStateOf(activeTab?.title.orEmpty()) }
     var omniboxText by remember(activeTabId, currentUrl) { mutableStateOf(currentUrl) }
-    var isOmniboxFocused by remember { mutableStateOf(false) }
+    var showOmniboxOverlay by remember { mutableStateOf(false) }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
 
     var canGoBack by remember { mutableStateOf(false) }
@@ -181,21 +183,9 @@ private fun AliBrowserRootScreen(
 
     val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
 
-    // Fetch live search suggestions when typing in omnibox
-    LaunchedEffect(omniboxText, isOmniboxFocused) {
-        val q = omniboxText.trim()
-        if (!isOmniboxFocused || q.isEmpty() || q.startsWith("http://", true) || q.startsWith("https://", true)) {
-            suggestions = emptyList()
-            return@LaunchedEffect
-        }
-        delay(220)
-        val localMatches = runCatching {
-            val bm = db.searchBookmarks(q).map { it.title.ifBlank { it.url } }
-            val hi = db.searchHistory(q).map { it.title.ifBlank { it.url } }
-            (bm + hi).distinct().take(3)
-        }.getOrDefault(emptyList())
-        val remote = fetchGoogleSuggestions(q)
-        suggestions = (localMatches + remote).distinct().take(7)
+    val displayHost = remember(currentUrl) {
+        if (currentUrl.isBlank()) ""
+        else runCatching { Uri.parse(currentUrl).host?.removePrefix("www.") ?: currentUrl }.getOrDefault(currentUrl)
     }
 
     fun resolveInputUrl(raw: String): String {
@@ -227,7 +217,7 @@ private fun AliBrowserRootScreen(
         val target = resolveInputUrl(raw)
         if (target.isBlank()) return
         focusManager.clearFocus()
-        isOmniboxFocused = false
+        showOmniboxOverlay = false
         suggestions = emptyList()
         loadErrorText = ""
         ensureSessionOpen(activeSession)
@@ -236,7 +226,47 @@ private fun AliBrowserRootScreen(
         activeSession.loadUri(target)
     }
 
-    // Attach GeckoSession listeners to the active session
+    val voiceLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!spoken.isNullOrBlank()) navigateTo(spoken)
+    }
+
+    fun startVoiceSearch() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (isPersian) "fa-IR" else Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PROMPT, if (isPersian) "صحبت کنید..." else "Speak to search...")
+        }
+        runCatching { voiceLauncher.launch(intent) }
+    }
+
+    // Live Google + local search suggestions
+    LaunchedEffect(omniboxText, showOmniboxOverlay) {
+        val q = omniboxText.trim()
+        if (!showOmniboxOverlay || q.isEmpty() || q.startsWith("http://", true) || q.startsWith("https://", true)) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(220)
+        val localMatches = runCatching {
+            val bm = db.searchBookmarks(q).map { it.title.ifBlank { it.url } }
+            val hi = db.searchHistory(q).map { it.title.ifBlank { it.url } }
+            (bm + hi).distinct().take(3)
+        }.getOrDefault(emptyList())
+        val remote = fetchGoogleSuggestions(q)
+        suggestions = (localMatches + remote).distinct().take(7)
+    }
+
+    LaunchedEffect(showOmniboxOverlay) {
+        if (showOmniboxOverlay) {
+            delay(80)
+            runCatching { omniboxFocusRequester.requestFocus() }
+        }
+    }
+
+    // Attach GeckoSession listeners
     DisposableEffect(activeSession) {
         ensureSessionOpen(activeSession)
         activeSession.progressDelegate = object : GeckoSession.ProgressDelegate {
@@ -284,18 +314,18 @@ private fun AliBrowserRootScreen(
         onDispose { }
     }
 
-    BackHandler(enabled = hubState.activeRoute != AliV13Route.NONE || showFindBar || isOmniboxFocused || canGoBack) {
+    BackHandler(enabled = hubState.activeRoute != AliV13Route.NONE || showOmniboxOverlay || showFindBar || canGoBack) {
         when {
             hubState.activeRoute != AliV13Route.NONE -> hubState.close()
+            showOmniboxOverlay -> {
+                showOmniboxOverlay = false
+                suggestions = emptyList()
+                focusManager.clearFocus()
+            }
             showFindBar -> {
                 showFindBar = false
                 findQuery = ""
                 activeSession.finder.clear()
-            }
-            isOmniboxFocused -> {
-                focusManager.clearFocus()
-                isOmniboxFocused = false
-                suggestions = emptyList()
             }
             canGoBack -> activeSession.goBack()
         }
@@ -304,176 +334,15 @@ private fun AliBrowserRootScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(AmoledBlack)
+            .background(AliProTheme.Black)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Chrome-style AMOLED glass toolbar
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                color = GlassSurface
-            ) {
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        IconButton(
-                            onClick = {
-                                currentUrl = ""
-                                omniboxText = ""
-                                loadErrorText = ""
-                                suggestions = emptyList()
-                                focusManager.clearFocus()
-                            },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(Icons.Default.Home, contentDescription = "Home", tint = Color.White, modifier = Modifier.size(20.dp))
-                        }
-
-                        // Pill Omnibox
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(40.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(Color(0xFF1A2233))
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                if (currentUrl.startsWith("https://", true)) Icons.Default.Lock else Icons.Default.Search,
-                                contentDescription = null,
-                                tint = if (currentUrl.startsWith("https://", true)) AliCyan else Color(0xFF9AA4B2),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                BasicTextField(
-                                    value = omniboxText,
-                                    onValueChange = { omniboxText = it },
-                                    singleLine = true,
-                                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-                                    cursorBrush = SolidColor(AliCyan),
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                    keyboardActions = KeyboardActions(onGo = { navigateTo(omniboxText) }),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .onFocusChanged { isOmniboxFocused = it.isFocused },
-                                    decorationBox = { inner ->
-                                        if (omniboxText.isEmpty()) {
-                                            Text(
-                                                text = if (isPersian) "جستجو یا آدرس سایت..." else "Search or type URL...",
-                                                color = Color(0xFF7B8594),
-                                                fontSize = 13.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        inner()
-                                    }
-                                )
-                            }
-                            if (isOmniboxFocused && omniboxText.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { omniboxText = ""; suggestions = emptyList() },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color(0xFF9AA4B2), modifier = Modifier.size(16.dp))
-                                }
-                            } else {
-                                VoiceSearchIconButton(isPersian = isPersian) { spoken ->
-                                    navigateTo(spoken)
-                                }
-                            }
-                        }
-
-                        // Tab count button -> opens ChromeStyleTabSwitcher
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color.White.copy(alpha = 0.08f))
-                                .clickable { hubState.open(AliV13Route.TAB_SWITCHER) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "${tabManager.tabs.size}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (activeTab?.isIncognito == true) Color(0xFFB388FF) else AliCyan
-                            )
-                        }
-
-                        // 3-dot Menu -> opens ChromeStyleMenuSheet
-                        IconButton(
-                            onClick = { hubState.showChromeMenu = true },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Menu", tint = Color.White)
-                        }
-                    }
-
-                    if (progress in 1..99) {
-                        LinearProgressIndicator(
-                            progress = { progress / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp),
-                            color = AliCyan,
-                            trackColor = Color.Transparent
-                        )
-                    }
-                }
-            }
-
-            // Live Search Suggestions Dropdown
-            if (isOmniboxFocused && suggestions.isNotEmpty()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = Color(0xFF0E1420),
-                    tonalElevation = 8.dp
-                ) {
-                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
-                        items(suggestions) { item ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { navigateTo(item) }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(Icons.Default.Search, contentDescription = null, tint = AliCyan, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = item,
-                                    color = Color(0xFFF2F4F8),
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { omniboxText = item },
-                                    modifier = Modifier.size(24.dp)
-                                ) {
-                                    Icon(Icons.Default.NorthWest, contentDescription = "Fill", tint = Color(0xFF9AA4B2), modifier = Modifier.size(15.dp))
-                                }
-                            }
-                            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
-                        }
-                    }
-                }
-            }
-
             // Optional Find-in-page bar
             if (showFindBar) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFF141A26))
+                        .background(AliProTheme.GlassElevated)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -547,7 +416,7 @@ private fun AliBrowserRootScreen(
                 }
             }
 
-            // Main Web Content / Start Page
+            // Main Web Content + Pro Start Page
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -568,11 +437,148 @@ private fun AliBrowserRootScreen(
                 )
 
                 if (currentUrl.isBlank()) {
-                    StartPageView(
+                    AliProStartPage(
                         isPersian = isPersian,
+                        isIncognito = isIncognito,
+                        onSearchTap = {
+                            omniboxText = ""
+                            showOmniboxOverlay = true
+                        },
+                        onVoiceTap = { startVoiceSearch() },
                         onOpenUrl = { navigateTo(it) },
-                        onOpenHub = { hubState.open(AliV13Route.TOOLS_HUB) }
+                        onOpenIncognito = { tabManager.createTab(url = "", isIncognito = true) },
+                        onOpenBookmarks = { hubState.open(AliV13Route.POWER_SUITE) },
+                        onOpenSnapshots = { hubState.open(AliV13Route.SESSION_SNAPSHOTS) },
+                        onOpenToolsHub = { hubState.open(AliV13Route.TOOLS_HUB) }
                     )
+                }
+            }
+
+            // Floating AMOLED glass bottom address bar (thumb-friendly)
+            AliProFloatingBottomBar(
+                displayHost = displayHost,
+                isSecure = currentUrl.startsWith("https://", true),
+                isIncognito = isIncognito,
+                tabCount = tabManager.tabs.size,
+                progress = progress,
+                onUrlTap = {
+                    omniboxText = currentUrl
+                    showOmniboxOverlay = true
+                },
+                onReload = {
+                    if (currentUrl.isBlank()) hubState.open(AliV13Route.TOOLS_HUB)
+                    else activeSession.reload()
+                },
+                onOpenTabs = { hubState.open(AliV13Route.TAB_SWITCHER) },
+                onOpenMenu = { hubState.showChromeMenu = true }
+            )
+        }
+
+        // Fullscreen Omnibox Search Overlay with Chrome Current Page Row & Live Suggestions
+        if (showOmniboxOverlay) {
+            Surface(modifier = Modifier.fillMaxSize(), color = AliProTheme.Black) {
+                Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AliGlassIconButton(
+                            icon = Icons.Default.ArrowForward,
+                            contentDescription = "Back",
+                            size = 38.dp,
+                            onClick = {
+                                showOmniboxOverlay = false
+                                suggestions = emptyList()
+                                focusManager.clearFocus()
+                            }
+                        )
+                        AliGlassContainer(
+                            modifier = Modifier.weight(1f).height(46.dp),
+                            shape = RoundedCornerShape(23.dp),
+                            highlighted = true
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    BasicTextField(
+                                        value = omniboxText,
+                                        onValueChange = { omniboxText = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = AliProTheme.TextPrimary, fontSize = 14.sp),
+                                        cursorBrush = SolidColor(AliProTheme.Cyan),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                        keyboardActions = KeyboardActions(onGo = { navigateTo(omniboxText) }),
+                                        modifier = Modifier.weight(1f).focusRequester(omniboxFocusRequester),
+                                        decorationBox = { inner ->
+                                            if (omniboxText.isEmpty()) {
+                                                Text(
+                                                    text = if (isPersian) "جستجو یا آدرس سایت..." else "Search or type URL...",
+                                                    color = AliProTheme.TextSecondary,
+                                                    fontSize = 14.sp
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    )
+                                }
+                                if (omniboxText.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { omniboxText = ""; suggestions = emptyList() },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear", tint = AliProTheme.TextSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                } else {
+                                    VoiceSearchIconButton(isPersian = isPersian) { spoken ->
+                                        navigateTo(spoken)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (currentUrl.isNotBlank()) {
+                        ChromeCurrentPageActionRow(
+                            title = currentTitle,
+                            url = currentUrl,
+                            isPersian = isPersian,
+                            onEditUrl = { omniboxText = currentUrl }
+                        )
+                    }
+
+                    LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        items(suggestions) { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { navigateTo(item) }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.Search, contentDescription = null, tint = AliProTheme.Cyan, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = item,
+                                    color = AliProTheme.TextPrimary,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { omniboxText = item },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.NorthWest, contentDescription = "Fill", tint = AliProTheme.TextSecondary, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
+                        }
+                    }
                 }
             }
         }
@@ -654,62 +660,5 @@ private fun AliBrowserRootScreen(
             },
             onOpenSettings = { hubState.open(AliV13Route.TOOLS_HUB) }
         )
-    }
-}
-
-@Composable
-private fun StartPageView(
-    isPersian: Boolean,
-    onOpenUrl: (String) -> Unit,
-    onOpenHub: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(AmoledBlack)
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = "Ali Browser",
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-            color = AliCyan
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = if (isPersian) "نسخه‌ی ۱.۳ • AMOLED Glass Edition" else "v1.3 • AMOLED Glass Edition",
-            fontSize = 13.sp,
-            color = Color(0xFF9AA4B2)
-        )
-        Spacer(Modifier.height(24.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf(
-                "Google" to "https://www.google.com",
-                "GitHub" to "https://github.com",
-                "YouTube" to "https://www.youtube.com"
-            ).forEach { (label, url) ->
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = GlassSurface,
-                    modifier = Modifier.clickable { onOpenUrl(url) }
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.height(20.dp))
-        OutlinedButton(onClick = onOpenHub, shape = RoundedCornerShape(14.dp)) {
-            Icon(Icons.Default.Apps, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(if (isPersian) "باز کردن مرکز ابزارها" else "Open Tools Hub")
-        }
     }
 }
