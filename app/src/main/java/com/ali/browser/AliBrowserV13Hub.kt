@@ -30,6 +30,12 @@ enum class AliV13Route {
     POWER_SUITE,
     MEGA_LAB,
     ULTRA_LAB,
+    PRO_TOOLBOX,
+    SMART_KIT,
+    DEV_FINANCE_KIT,
+    DAILY_UTILITY_KIT,
+    EXTRA_UTILITIES_KIT,
+    PRODUCTIVITY_KIT,
     SSL_CHAIN,
     HAR_ANALYZER,
     LAN_SERVER,
@@ -58,7 +64,7 @@ private data class HubShortcut(
     val titleFa: String,
     val titleEn: String,
     val icon: ImageVector,
-    val tint: Color = Color(0xFF00E5FF)
+    val tint: Color = AliProTheme.Cyan
 )
 
 @Composable
@@ -194,6 +200,42 @@ fun AliV13OverlayHost(
             onClose = { hubState.close() }
         )
 
+        AliV13Route.PRO_TOOLBOX -> ChromeProToolboxOverlay(
+            currentUrl = currentUrl,
+            db = db,
+            isPersian = isPersian,
+            onOpenUrl = onOpenUrl,
+            onClose = { hubState.close() }
+        )
+
+        AliV13Route.SMART_KIT -> ChromeSmartKitOverlay(
+            isPersian = isPersian,
+            onOpenUrl = onOpenUrl,
+            onClose = { hubState.close() }
+        )
+
+        AliV13Route.DEV_FINANCE_KIT -> ChromeDevFinanceKitOverlay(
+            isPersian = isPersian,
+            onClose = { hubState.close() }
+        )
+
+        AliV13Route.DAILY_UTILITY_KIT -> ChromeDailyUtilityKitOverlay(
+            currentUrl = currentUrl,
+            isPersian = isPersian,
+            onOpenUrl = onOpenUrl,
+            onClose = { hubState.close() }
+        )
+
+        AliV13Route.EXTRA_UTILITIES_KIT -> ChromeExtraUtilitiesKitOverlay(
+            isPersian = isPersian,
+            onClose = { hubState.close() }
+        )
+
+        AliV13Route.PRODUCTIVITY_KIT -> ChromeProductivityKitOverlay(
+            isPersian = isPersian,
+            onClose = { hubState.close() }
+        )
+
         AliV13Route.SSL_CHAIN -> SslCertChainOverlay(
             currentUrl = currentUrl,
             isPersian = isPersian,
@@ -249,21 +291,27 @@ private fun AliV13ToolsHubScreen(
 ) {
     val shortcuts = remember {
         listOf(
-            HubShortcut(AliV13Route.POWER_SUITE, "پاور سوئیت (۵ ابزار)", "Power Suite (5)", Icons.Default.AutoAwesome),
-            HubShortcut(AliV13Route.MEGA_LAB, "مگا لب (۱۰ ابزار)", "Mega Lab (10)", Icons.Default.Science),
-            HubShortcut(AliV13Route.ULTRA_LAB, "اولترا لب (۱۰ ابزار)", "Ultra Lab (10)", Icons.Default.Memory),
+            HubShortcut(AliV13Route.POWER_SUITE, "پاور سوئیت (۵)", "Power Suite (5)", Icons.Default.AutoAwesome),
+            HubShortcut(AliV13Route.MEGA_LAB, "مگا لب (۱۰)", "Mega Lab (10)", Icons.Default.Science),
+            HubShortcut(AliV13Route.ULTRA_LAB, "اولترا لب (۱۰)", "Ultra Lab (10)", Icons.Default.Memory),
+            HubShortcut(AliV13Route.PRO_TOOLBOX, "جعبه‌ابزار حرفه‌ای (۸)", "Pro Toolbox (8)", Icons.Default.Build, AliProTheme.Emerald),
+            HubShortcut(AliV13Route.SMART_KIT, "ابزار هوشمند (۶)", "Smart Kit (6)", Icons.Default.Widgets),
+            HubShortcut(AliV13Route.DEV_FINANCE_KIT, "تحلیل و محاسبات (۶)", "Analytics & Calc (6)", Icons.Default.Insights, AliProTheme.Violet),
+            HubShortcut(AliV13Route.DAILY_UTILITY_KIT, "کاربردی روزمره (۶)", "Daily Utility (6)", Icons.Default.Handyman, AliProTheme.Amber),
+            HubShortcut(AliV13Route.EXTRA_UTILITIES_KIT, "تکمیلی (۶)", "Extra Utilities (6)", Icons.Default.Extension),
+            HubShortcut(AliV13Route.PRODUCTIVITY_KIT, "بهره‌وری و دانشجویی (۶)", "Productivity (6)", Icons.Default.Checklist, AliProTheme.Emerald),
             HubShortcut(AliV13Route.TAB_GROUPS, "گروه‌های تب", "Tab Groups", Icons.Default.Tab),
-            HubShortcut(AliV13Route.SESSION_SNAPSHOTS, "اسنپ‌شات نشست", "Snapshots", Icons.Default.Restore),
-            HubShortcut(AliV13Route.SSL_CHAIN, "زنجیره SSL", "SSL Chain", Icons.Default.Security, Color(0xFF00E676)),
+            HubShortcut(AliV13Route.SESSION_SNAPSHOTS, "اسنپ‌شات نشست", "Snapshots", Icons.Default.Restore, AliProTheme.Amber),
+            HubShortcut(AliV13Route.SSL_CHAIN, "زنجیره SSL", "SSL Chain", Icons.Default.Security, AliProTheme.Emerald),
             HubShortcut(AliV13Route.HAR_ANALYZER, "تحلیل HAR", "HAR Waterfall", Icons.Default.Timeline),
-            HubShortcut(AliV13Route.LAN_SERVER, "سرور LAN", "LAN Server", Icons.Default.WifiTethering, Color(0xFFFFB300)),
+            HubShortcut(AliV13Route.LAN_SERVER, "سرور LAN", "LAN Server", Icons.Default.WifiTethering, AliProTheme.Amber),
             HubShortcut(AliV13Route.JS_CONSOLE, "کنسول JS", "JS Console", Icons.Default.Terminal),
             HubShortcut(AliV13Route.SMART_TEXT, "ابزار متن", "Smart Text", Icons.Default.TextFields),
-            HubShortcut(AliV13Route.SITE_NOTES, "یادداشت سایت", "Site Notes", Icons.Default.NoteAlt)
+            HubShortcut(AliV13Route.SITE_NOTES, "یادداشت سایت", "Site Notes", Icons.Default.NoteAlt, AliProTheme.Violet)
         )
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF000000)) {
+    Surface(modifier = Modifier.fillMaxSize(), color = AliProTheme.Black) {
         Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -274,21 +322,36 @@ private fun AliV13ToolsHubScreen(
                     text = if (isPersian) "مرکز ابزارهای Ali Browser v1.3" else "Ali Browser v1.3 Hub",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFFF2F4F8)
+                    color = AliProTheme.TextPrimary
                 )
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFFF2F4F8))
-                }
+                AliGlassIconButton(
+                    icon = Icons.Default.Close,
+                    contentDescription = "Close",
+                    size = 36.dp,
+                    onClick = onClose
+                )
             }
 
-            OutlinedButton(
-                onClick = onToggleVideoBar,
+            AliGlassContainer(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(16.dp),
+                highlighted = true,
+                onClick = onToggleVideoBar
             ) {
-                Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (isPersian) "نمایش / مخفی کردن نوار سرعت ویدیو و PiP" else "Toggle Video Speed & PiP Bar")
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Speed, contentDescription = null, tint = AliProTheme.Cyan, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (isPersian) "نمایش / مخفی کردن نوار سرعت ویدیو و PiP" else "Toggle Video Speed & PiP Bar",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AliProTheme.TextPrimary
+                    )
+                }
             }
 
             LazyVerticalGrid(
@@ -298,27 +361,26 @@ private fun AliV13ToolsHubScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(shortcuts, key = { it.route.name }) { item ->
-                    Card(
+                    AliGlassContainer(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(104.dp)
-                            .clickable { onSelectRoute(item.route) },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F141E))
+                            .height(100.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        onClick = { onSelectRoute(item.route) }
                     ) {
                         Column(
                             modifier = Modifier.fillMaxSize().padding(10.dp),
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(item.icon, contentDescription = null, tint = item.tint, modifier = Modifier.size(28.dp))
+                            Icon(item.icon, contentDescription = null, tint = item.tint, modifier = Modifier.size(26.dp))
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = if (isPersian) item.titleFa else item.titleEn,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 textAlign = TextAlign.Center,
-                                color = Color(0xFFF2F4F8)
+                                color = AliProTheme.TextPrimary
                             )
                         }
                     }
