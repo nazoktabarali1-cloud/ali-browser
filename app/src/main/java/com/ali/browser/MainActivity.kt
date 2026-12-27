@@ -45,10 +45,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebRequestError
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -151,7 +153,10 @@ private fun AliBrowserRootScreen(
 
     val activeTabId = tabManager.activeTabId.value
     val activeTab = tabManager.tabs.find { it.id == activeTabId } ?: tabManager.tabs.firstOrNull()
-    val activeSession: GeckoSession? = activeTab?.session
+
+    // Fallback session ensures GeckoView always has a valid GeckoSession even if TabManager didn't attach one
+    val fallbackSession = remember(activeTabId) { GeckoSession() }
+    val activeSession: GeckoSession = activeTab?.session ?: fallbackSession
 
     var currentUrl by remember(activeTabId) { mutableStateOf(activeTab?.url.orEmpty()) }
     var currentTitle by remember(activeTabId) { mutableStateOf(activeTab?.title.orEmpty()) }
@@ -165,6 +170,7 @@ private fun AliBrowserRootScreen(
     var isDesktopMode by remember { mutableStateOf(false) }
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
+    var loadErrorText by remember { mutableStateOf("") }
     var isBookmarked by remember(currentUrl) {
         mutableStateOf(
             currentUrl.isNotBlank() && runCatching {
@@ -206,10 +212,13 @@ private fun AliBrowserRootScreen(
         }
     }
 
-    fun ensureSessionOpen(session: GeckoSession?) {
-        if (session == null) return
+    fun ensureSessionOpen(session: GeckoSession) {
         if (!session.isOpen) {
-            runCatching { session.open(geckoRuntime) }
+            try {
+                session.open(geckoRuntime)
+            } catch (e: Exception) {
+                Toast.makeText(context, "Session open error: ${e.message}", Toast.LENGTH_LONG).show()
+            }
         }
         runCatching { session.setActive(true) }
     }
@@ -220,49 +229,56 @@ private fun AliBrowserRootScreen(
         focusManager.clearFocus()
         isOmniboxFocused = false
         suggestions = emptyList()
-        val tab = activeTab ?: return
-        val session = tab.session ?: return
-        ensureSessionOpen(session)
+        loadErrorText = ""
+        ensureSessionOpen(activeSession)
         currentUrl = target
         omniboxText = target
-        session.loadUri(target)
+        activeSession.loadUri(target)
     }
 
-    // Attach GeckoSession listeners to the active tab
+    // Attach GeckoSession listeners to the active session
     DisposableEffect(activeSession) {
-        val session = activeSession
-        if (session != null) {
-            ensureSessionOpen(session)
-            session.progressDelegate = object : GeckoSession.ProgressDelegate {
-                override fun onPageStart(s: GeckoSession, url: String) {
-                    currentUrl = url
-                    omniboxText = url
-                    progress = 10
-                }
-
-                override fun onPageStop(s: GeckoSession, success: Boolean) {
-                    progress = 0
-                }
-
-                override fun onProgressChange(s: GeckoSession, p: Int) {
-                    progress = if (p in 1..99) p else 0
-                }
+        ensureSessionOpen(activeSession)
+        activeSession.progressDelegate = object : GeckoSession.ProgressDelegate {
+            override fun onPageStart(s: GeckoSession, url: String) {
+                currentUrl = url
+                omniboxText = url
+                loadErrorText = ""
+                progress = 10
             }
 
-            session.contentDelegate = object : GeckoSession.ContentDelegate {
-                override fun onTitleChange(s: GeckoSession, title: String?) {
-                    currentTitle = title.orEmpty()
-                }
+            override fun onPageStop(s: GeckoSession, success: Boolean) {
+                progress = 0
             }
 
-            session.navigationDelegate = object : GeckoSession.NavigationDelegate {
-                override fun onCanGoBack(s: GeckoSession, value: Boolean) {
-                    canGoBack = value
-                }
+            override fun onProgressChange(s: GeckoSession, p: Int) {
+                progress = if (p in 1..99) p else 0
+            }
+        }
 
-                override fun onCanGoForward(s: GeckoSession, value: Boolean) {
-                    canGoForward = value
-                }
+        activeSession.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onTitleChange(s: GeckoSession, title: String?) {
+                currentTitle = title.orEmpty()
+            }
+        }
+
+        activeSession.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onCanGoBack(s: GeckoSession, value: Boolean) {
+                canGoBack = value
+            }
+
+            override fun onCanGoForward(s: GeckoSession, value: Boolean) {
+                canGoForward = value
+            }
+
+            override fun onLoadError(
+                session: GeckoSession,
+                uri: String?,
+                error: WebRequestError
+            ): GeckoResult<String>? {
+                loadErrorText = "Error (${error.code}): ${uri.orEmpty()}"
+                Toast.makeText(context, loadErrorText, Toast.LENGTH_LONG).show()
+                return null
             }
         }
         onDispose { }
@@ -274,14 +290,14 @@ private fun AliBrowserRootScreen(
             showFindBar -> {
                 showFindBar = false
                 findQuery = ""
-                activeSession?.finder?.clear()
+                activeSession.finder.clear()
             }
             isOmniboxFocused -> {
                 focusManager.clearFocus()
                 isOmniboxFocused = false
                 suggestions = emptyList()
             }
-            canGoBack -> activeSession?.goBack()
+            canGoBack -> activeSession.goBack()
         }
     }
 
@@ -308,6 +324,7 @@ private fun AliBrowserRootScreen(
                             onClick = {
                                 currentUrl = ""
                                 omniboxText = ""
+                                loadErrorText = ""
                                 suggestions = emptyList()
                                 focusManager.clearFocus()
                             },
@@ -465,29 +482,29 @@ private fun AliBrowserRootScreen(
                         value = findQuery,
                         onValueChange = {
                             findQuery = it
-                            if (it.isNotBlank()) activeSession?.finder?.find(it, 0)
-                            else activeSession?.finder?.clear()
+                            if (it.isNotBlank()) activeSession.finder.find(it, 0)
+                            else activeSession.finder.clear()
                         },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         placeholder = { Text(if (isPersian) "جستجو در صفحه..." else "Find in page...") }
                     )
                     IconButton(onClick = {
-                        if (findQuery.isNotBlank()) activeSession?.finder?.find(findQuery, GeckoSession.FINDER_FIND_BACKWARDS)
+                        if (findQuery.isNotBlank()) activeSession.finder.find(findQuery, GeckoSession.FINDER_FIND_BACKWARDS)
                     }) { Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Prev") }
                     IconButton(onClick = {
-                        if (findQuery.isNotBlank()) activeSession?.finder?.find(findQuery, 0)
+                        if (findQuery.isNotBlank()) activeSession.finder.find(findQuery, 0)
                     }) { Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next") }
                     IconButton(onClick = {
                         showFindBar = false
                         findQuery = ""
-                        activeSession?.finder?.clear()
+                        activeSession.finder.clear()
                     }) { Icon(Icons.Default.Close, contentDescription = "Close") }
                 }
             }
 
             // Pull-to-refresh strip
-            PullToRefreshStrip(onRefresh = { activeSession?.reload() })
+            PullToRefreshStrip(onRefresh = { activeSession.reload() })
 
             // QuickFill password banner
             QuickFillBanner(
@@ -514,25 +531,41 @@ private fun AliBrowserRootScreen(
                 )
             }
 
-            // Main Web Content / Start Page (keep GeckoView attached when activeSession != null)
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (activeSession != null) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            GeckoView(ctx).apply {
-                                ensureSessionOpen(activeSession)
-                                setSession(activeSession)
-                            }
-                        },
-                        update = { view ->
-                            if (view.session != activeSession) {
-                                ensureSessionOpen(activeSession)
-                                view.setSession(activeSession)
-                            }
-                        }
-                    )
+            if (loadErrorText.isNotBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color(0xFF3A1218)
+                ) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = loadErrorText,
+                            color = Color(0xFFFF8A80),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
                 }
+            }
+
+            // Main Web Content / Start Page
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        GeckoView(ctx).apply {
+                            setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+                            coverUntilFirstPaint(android.graphics.Color.BLACK)
+                            ensureSessionOpen(activeSession)
+                            setSession(activeSession)
+                        }
+                    },
+                    update = { view ->
+                        if (view.session != activeSession) {
+                            ensureSessionOpen(activeSession)
+                            view.setSession(activeSession)
+                        }
+                    }
+                )
 
                 if (currentUrl.isBlank()) {
                     StartPageView(
@@ -566,14 +599,14 @@ private fun AliBrowserRootScreen(
                 currentUrl = t?.url.orEmpty()
                 omniboxText = currentUrl
                 currentTitle = t?.title.orEmpty()
-                ensureSessionOpen(t?.session)
+                t?.session?.let { ensureSessionOpen(it) }
             },
             onCloseTab = { tabManager.closeTab(it) },
             onNewTab = { incognito -> tabManager.createTab(url = "", isIncognito = incognito) },
             onCloseAllTabs = { incognito ->
                 tabManager.tabs.filter { it.isIncognito == incognito }.forEach { tabManager.closeTab(it.id) }
             },
-            onForward = { activeSession?.goForward() },
+            onForward = { activeSession.goForward() },
             onToggleBookmark = {
                 if (currentUrl.isNotBlank()) {
                     runCatching {
@@ -595,7 +628,7 @@ private fun AliBrowserRootScreen(
                     Toast.makeText(context, if (isPersian) "در صف دانلود قرار گرفت" else "Added to downloads", Toast.LENGTH_SHORT).show()
                 }
             },
-            onReload = { activeSession?.reload() },
+            onReload = { activeSession.reload() },
             onOpenHistory = { hubState.open(AliV13Route.POWER_SUITE) },
             onOpenDownloads = { hubState.open(AliV13Route.POWER_SUITE) },
             onOpenBookmarks = { hubState.open(AliV13Route.POWER_SUITE) },
@@ -612,12 +645,12 @@ private fun AliBrowserRootScreen(
             onFindInPage = { showFindBar = true },
             onToggleDesktop = {
                 isDesktopMode = !isDesktopMode
-                activeSession?.settings?.userAgentMode = if (isDesktopMode) {
+                activeSession.settings.userAgentMode = if (isDesktopMode) {
                     GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 } else {
                     GeckoSessionSettings.USER_AGENT_MODE_MOBILE
                 }
-                activeSession?.reload()
+                activeSession.reload()
             },
             onOpenSettings = { hubState.open(AliV13Route.TOOLS_HUB) }
         )
